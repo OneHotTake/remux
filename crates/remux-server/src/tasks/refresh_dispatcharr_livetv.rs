@@ -786,7 +786,7 @@ mod tests {
                     kind: kind.into(),
                     config: serde_json::Value::Null.into(),
                 },
-                resources: vec![],
+                resources: vec![remux_sdks::stremio::ResourceType::Catalog],
                 types: None,
                 enabled: true,
                 priority: 0,

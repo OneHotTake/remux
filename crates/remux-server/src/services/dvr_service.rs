@@ -2115,7 +2115,7 @@ mod tests {
                     .clone()
                     .into(),
             },
-            resources: vec![],
+            resources: vec![remux_sdks::stremio::ResourceType::Catalog],
             types: None,
             enabled: true,
             priority: 0,
@@ -2131,9 +2131,8 @@ mod tests {
         row.insert(&ctx.db)
             .await
             .unwrap();
-        // Real caps, not `Default::default()`: `syncable_configs` walks the
-        // `channels` catalog through `AddonRuntime.caps.catalog`, which a
-        // default-constructed runtime has none of.
+        // Use the actual addon capabilities as well as the Catalog resource.
+        // DVR sync skips addons whose channel catalog is disabled.
         use crate::addons::AddonPreset as _;
         let caps = crate::addons::dispatcharr::DispatcharrPreset
             .from_cfg(addon, &cfg, &ctx.config)

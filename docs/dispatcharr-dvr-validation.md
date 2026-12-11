@@ -2,6 +2,9 @@
 
 Use a disposable Remux instance with the Dispatcharr addon. This exercise uses
 Remux's Jellyfin-compatible HTTP API and the actual Dispatcharr recorder.
+Keep the addon's Catalog resource and channel catalog enabled. Current Remux
+also requires the Catalog resource in a test addon's registration for guide
+and recording synchronization.
 
 ## Before booking
 
