@@ -4,6 +4,23 @@ use crate::{common, db};
 use anyhow::Result;
 use chrono::Datelike;
 
+pub fn fields_include_relations(fields: Option<&[ItemFields]>) -> bool {
+    fields.is_some_and(|fields| {
+        fields.contains(&ItemFields::People)
+            || fields.contains(&ItemFields::Genres)
+            || fields.contains(&ItemFields::Studios)
+            || fields.contains(&ItemFields::ProductionLocations)
+    })
+}
+
+pub fn fields_include_people(fields: Option<&[ItemFields]>) -> bool {
+    fields.is_some_and(|fields| fields.contains(&ItemFields::People))
+}
+
+pub fn fields_include_tags(fields: Option<&[ItemFields]>) -> bool {
+    fields.is_some_and(|fields| fields.contains(&ItemFields::Tags))
+}
+
 pub fn inject_lyric_stream(source: &mut MediaSourceInfo) {
     let next_idx = source
         .media_streams
@@ -15,7 +32,7 @@ pub fn inject_lyric_stream(source: &mut MediaSourceInfo) {
     source
         .media_streams
         .push(MediaStream {
-            type_: Some(MediaStreamType::Lyric),
+            type_: MediaStreamType::Lyric,
             index: next_idx,
             is_external: true,
             ..Default::default()
@@ -111,6 +128,7 @@ pub fn device_info_from(
                     .expose()
                     == caller_token,
             ),
+            four_k: Some(device.four_k_support()),
         }),
     }
 }
@@ -173,6 +191,7 @@ impl Into<MediaType> for db::MediaKind {
             db::MediaKind::Subtitle => MediaType::Video,
             db::MediaKind::Intro => MediaType::Video,
             db::MediaKind::Recording => MediaType::Recording,
+            db::MediaKind::Trailer => MediaType::Trailer,
         }
     }
 }
@@ -183,7 +202,11 @@ pub fn db_media_kind_to_collection_type(
     match kind {
         db::CollectionMediaKind::Movie => Some(CollectionType::Movies),
         db::CollectionMediaKind::Series => Some(CollectionType::Tvshows),
-        db::CollectionMediaKind::Mixed => Some(CollectionType::Mixed),
+        // Jellyfin has no type for episodes; a tvshows library is expected to
+        // hold series, so clients get the neutral mixed type instead.
+        db::CollectionMediaKind::Episode | db::CollectionMediaKind::Mixed => {
+            Some(CollectionType::Mixed)
+        }
         db::CollectionMediaKind::Music => Some(CollectionType::Music),
         db::CollectionMediaKind::Collection => Some(CollectionType::Boxsets),
         db::CollectionMediaKind::Playlist => Some(CollectionType::Playlists),
@@ -240,10 +263,6 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
     }
 }
 
-fn image_tag(url: Option<&str>) -> Option<String> {
-    url.map(|u| u.to_string())
-}
-
 fn media_image_tag(media: &db::Media, kind: db::ImageKind) -> Option<String> {
     media
         .images
@@ -262,15 +281,34 @@ fn parent_image_tag(parent: Option<&db::Media>, kind: db::ImageKind) -> Option<S
         })
 }
 
+/// A series' or season's `PlayedPercentage`: Jellyfin reports it from the
+/// episode counts, 0 included, rather than from a playback position.
+fn folder_played_percentage(media: &db::Media) -> Option<f32> {
+    matches!(media.kind, db::MediaKind::Series | db::MediaKind::Season)
+        .then_some(media.played_percentage)
+        .flatten()
+        .map(|p| p as f32)
+}
+
 pub fn db_state_to_dto(
     state: db::UserMediaState,
     media: &db::Media,
 ) -> UserItemDataDto {
     use crate::common::ToRunTimeTicks;
+    // Live TV has no position to resume from; clients would open the channel
+    // at that offset.
+    let position = if media
+        .kind
+        .supports_position_resume()
+    {
+        state.playback_position
+    } else {
+        0
+    };
     let played_percentage = media
         .runtime
         .filter(|&r| r > 0)
-        .map(|r| (state.playback_position as f32 / r as f32 * 100.0).clamp(0.0, 100.0));
+        .map(|r| (position as f32 / r as f32 * 100.0).clamp(0.0, 100.0));
     UserItemDataDto {
         played: state.play_count > 0
             || state
@@ -280,16 +318,17 @@ pub fn db_state_to_dto(
             .last_played_at
             .or(state.played_at)
             .map(|x| x.and_utc()),
-        playback_position_ticks: state
-            .playback_position
+        playback_position_ticks: position
             .to_ticks(common::TickUnit::Seconds)
             .unwrap_or(0),
         play_count: state.play_count as i32,
         is_favorite: state.favorite,
         rating: state.rating,
         likes: state.likes(),
-        // Jellyfin omits PlayedPercentage when it is 0
-        played_percentage: played_percentage.filter(|&p| p > 0.0),
+        played_percentage: folder_played_percentage(media).or(
+            // Jellyfin omits a video's PlayedPercentage when it is 0
+            played_percentage.filter(|&p| p > 0.0),
+        ),
         unplayed_item_count: media.unplayed_item_count,
         key: media
             .id
@@ -297,6 +336,26 @@ pub fn db_state_to_dto(
         item_id: media.id,
         ..Default::default()
     }
+}
+
+/// A row's `UserData`, from the user state and folder counts
+/// `Media::get_by_filter` filled in.
+pub fn user_data_dto(media: &db::Media) -> UserItemDataDto {
+    media
+        .user_state
+        .clone()
+        .map(|s| db_state_to_dto(s, media))
+        .unwrap_or_else(|| UserItemDataDto {
+            item_id: media
+                .id
+                .clone(),
+            key: media
+                .id
+                .to_string(),
+            unplayed_item_count: media.unplayed_item_count,
+            played_percentage: folder_played_percentage(media),
+            ..Default::default()
+        })
 }
 
 /// Stub sources for items without resolvable sources: two entries so
@@ -330,7 +389,11 @@ fn proxied_media_source(source: &db::Media) -> MediaSourceInfo {
             if !request_headers.is_empty()
     );
     let path = if needs_proxy {
-        Some(format!("/stream/{}", source.id))
+        Some(format!(
+            "/stream/{}?token={}",
+            source.id,
+            crate::stream::stream_link_token(source.id)
+        ))
     } else {
         source
             .stream_info
@@ -386,8 +449,56 @@ fn synced_media_sources(
     infos
 }
 
-pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
-    use crate::common::{IntoVec, TickUnit, ToRunTimeTicks};
+/// The rating shown to clients. The stored `rating_audience` is weighted
+/// towards a prior, which suits sorting but pulls an episode, which has few
+/// votes, to nearly the same score as every other episode. Episodes show the
+/// provider's own score instead.
+fn community_rating(media: &db::Media) -> Option<f64> {
+    let provider = media
+        .external_ratings
+        .as_ref()
+        .filter(|ratings| {
+            ratings
+                .tmdb
+                .is_some()
+        });
+    match (&media.kind, provider) {
+        (db::MediaKind::Episode, Some(ratings)) => ratings.provider_rating(),
+        _ => media.rating_audience,
+    }
+}
+
+/// The response item for `media`, in the language of `translations`
+/// (`db::Translations::none()` for the server language).
+pub fn db_media_to_item(
+    media: db::Media,
+    hide_sources: bool,
+    translations: &db::Translations,
+) -> BaseItemDto {
+    db_media_to_item_inner(media, hide_sources, true, translations)
+}
+
+pub fn db_media_to_item_for_list(
+    media: db::Media,
+    hide_sources: bool,
+    fields: Option<&[ItemFields]>,
+    translations: &db::Translations,
+) -> BaseItemDto {
+    let include_sources = fields.is_some_and(|fields| {
+        fields.contains(&ItemFields::MediaSources) || fields.contains(&ItemFields::Path)
+    });
+    db_media_to_item_inner(media, hide_sources, include_sources, translations)
+}
+
+fn db_media_to_item_inner(
+    mut media: db::Media,
+    hide_sources: bool,
+    include_sources: bool,
+    translations: &db::Translations,
+) -> BaseItemDto {
+    use crate::common::ToRunTimeTicks;
+
+    translations.localize(&mut media);
 
     let type_ = media
         .kind
@@ -419,6 +530,18 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
                     .and_utc()
                     .timestamp()
             ))
+        } else if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Series) {
+            // A movie or series the provider has no poster for gets a
+            // generated title card (see `api/images.rs`). Without a tag,
+            // clients that draw a frame from the video show the "No streams
+            // available" clip as its poster. The tag follows the title this
+            // reader sees, so each language's card is cached apart.
+            Some(crate::services::image::ImageService::title_card_tag(
+                &media.title,
+                media
+                    .released_at
+                    .map(|d| d.year()),
+            ))
         } else {
             None
         }
@@ -437,7 +560,8 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
         ),
         overview: media
             .description
-            .clone(),
+            .clone()
+            .map(Into::into),
         play_access: Some("Full".to_string()),
         can_delete: Some(false),
         can_download: Some(false),
@@ -452,18 +576,35 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
         parent_id: media
             .parent_id
             .clone(),
+        // YouTube trailers only: clients hand a remote trailer to YouTube and
+        // can't play any other URL. Direct ones are local trailers.
         remote_trailers: media
             .trailers
-            .clone()
-            .map(|j| {
-                j.into_iter()
-                    .map(|id| ExternalUrl {
-                        name: Some("YouTube".to_string()),
-                        url: Some(format!("https://www.youtube.com/watch?v={id}")),
-                    })
-                    .collect()
+            .iter()
+            .flatten()
+            .filter_map(|t| {
+                Some(ExternalUrl {
+                    name: t
+                        .name
+                        .clone(),
+                    url: Some(t.youtube_url()?),
+                })
             })
-            .unwrap_or_default(),
+            .collect(),
+        local_trailer_count: media
+            .trailers
+            .as_ref()
+            .map(|trailers| {
+                trailers
+                    .iter()
+                    .filter(|t| {
+                        t.direct_url()
+                            .is_some()
+                    })
+                    .count() as i64
+            }),
+        extra_type: (media.kind == db::MediaKind::Trailer)
+            .then(|| "Trailer".to_string()),
         series_id: matches!(media.kind, db::MediaKind::Episode | db::MediaKind::Season)
             .then(|| {
                 media
@@ -474,29 +615,15 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
         season_id: (media.kind == db::MediaKind::Episode)
             .then(|| media.parent_id)
             .flatten(),
-        user_data: Some(
-            media
-                .user_state
-                .clone()
-                .map(|s| db_state_to_dto(s, &media))
-                .unwrap_or_else(|| UserItemDataDto {
-                    item_id: media
-                        .id
-                        .clone(),
-                    key: media
-                        .id
-                        .to_string(),
-                    unplayed_item_count: media.unplayed_item_count,
-                    ..Default::default()
-                }),
-        ),
+        user_data: Some(user_data_dto(&media)),
         media_type: match media.kind {
             db::MediaKind::Movie
             | db::MediaKind::Episode
             | db::MediaKind::TvChannel
             | db::MediaKind::TvProgram
             | db::MediaKind::Intro
-            | db::MediaKind::Recording => MediaType::Video,
+            | db::MediaKind::Recording
+            | db::MediaKind::Trailer => MediaType::Video,
             db::MediaKind::Track => MediaType::Audio,
             db::MediaKind::Playlist => match media.collection_media_kind {
                 Some(db::CollectionMediaKind::Music) => MediaType::Audio,
@@ -533,9 +660,7 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
         production_year: media
             .released_at
             .map(|d| d.year() as i64),
-        community_rating: media
-            .rating_audience
-            .map(|r| (r * 10.0).round() / 10.0),
+        community_rating: community_rating(&media).map(|r| (r * 10.0).round() / 10.0),
         critic_rating: media
             .rating_critic
             .clone(),
@@ -943,6 +1068,8 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
                 })
                 .unwrap_or_else(|| match media.kind {
                     db::MediaKind::Episode
+                    | db::MediaKind::TvChannel
+                    | db::MediaKind::TvProgram
                     | db::MediaKind::Collection
                     | db::MediaKind::Folder => 16.0 / 9.0,
                     _ => 0.6,
@@ -953,6 +1080,18 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
                 .external_ids
                 .dispatcharr_recording_fixture_id
                 .clone(),
+            watchlist: Some(
+                media
+                    .user_state
+                    .as_ref()
+                    .is_some_and(|s| s.watchlist),
+            ),
+            ignored: Some(
+                media
+                    .user_state
+                    .as_ref()
+                    .is_some_and(|s| s.ignored),
+            ),
             collection_kind: media
                 .collection_kind
                 .as_ref()
@@ -987,6 +1126,19 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
                 .clone(),
             image_config: media
                 .collection_image_config
+                .clone(),
+            collection_cover: crate::services::image::existing_cover(&media).map(
+                |cover| match cover {
+                    crate::services::image::ExistingCover::Source(_) => {
+                        CollectionCover::Uploaded
+                    }
+                    crate::services::image::ExistingCover::Gif => CollectionCover::Gif,
+                },
+            ),
+            sort_order: media.sort_order,
+            stremio_id: media
+                .external_ids
+                .custom_stremio_id
                 .clone(),
         }),
         enable_media_source_display: Some(true),
@@ -1121,48 +1273,55 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
     }
     item.external_urls = external_urls;
 
-    // several dlients require at least one stream
+    // several dlients require at least one stream. `Stream` is here because
+    // Android TV refetches an item by MediaSource id when a version is picked
+    // and reads `MediaSources` off that response without a PlaybackInfo call.
+    // A trailer plays its own URL, like a stream.
     if !hide_sources
         && (media.kind == db::MediaKind::Movie
             || media.kind == db::MediaKind::Episode
-            || media.kind == db::MediaKind::Track)
+            || media.kind == db::MediaKind::Track
+            || media.kind == db::MediaKind::Stream
+            || media.kind == db::MediaKind::Trailer)
     {
         item.can_download = Some(true);
-        item.media_sources = match media
-            .sources
-            .clone()
-        {
-            Some(sources) if sources.is_empty() => Some(stub_sources(&media)),
-            Some(sources) => {
-                let mut infos: Vec<MediaSourceInfo> = sources
-                    .into_iter()
-                    .map(MediaSourceInfo::from)
-                    .collect();
-                // Clients expect the first source's ID to equal the parent item's ID.
-                if !infos.is_empty() {
-                    infos[0].id = media.id;
-                    infos[0].e_tag = media.id;
-                }
-                Some(infos)
-            }
-            None => Some(stub_sources(&media)),
-        };
-        item.path = item
-            .media_sources
-            .as_ref()
-            .and_then(|s| s.first())
-            .and_then(|s| {
-                s.path
-                    .as_deref()
-            })
-            .map(|p| format!("{}.strm", p));
-        item.bitrate = item
-            .media_sources
-            .as_ref()
-            .and_then(|s| s.first())
-            .and_then(|s| s.bitrate);
         if media.kind != db::MediaKind::Track {
             item.video_type = Some(VideoType::VideoFile);
+        }
+        if include_sources {
+            item.media_sources = match media
+                .sources
+                .clone()
+            {
+                Some(sources) if sources.is_empty() => Some(stub_sources(&media)),
+                Some(sources) => {
+                    let mut infos: Vec<MediaSourceInfo> = sources
+                        .into_iter()
+                        .map(MediaSourceInfo::from)
+                        .collect();
+                    // Clients expect the first source's ID to equal the parent item's ID.
+                    if !infos.is_empty() {
+                        infos[0].id = media.id;
+                        infos[0].e_tag = media.id;
+                    }
+                    Some(infos)
+                }
+                None => Some(stub_sources(&media)),
+            };
+            item.path = item
+                .media_sources
+                .as_ref()
+                .and_then(|s| s.first())
+                .and_then(|s| {
+                    s.path
+                        .as_deref()
+                })
+                .map(|p| format!("{}.strm", p));
+            item.bitrate = item
+                .media_sources
+                .as_ref()
+                .and_then(|s| s.first())
+                .and_then(|s| s.bitrate);
         }
     }
 
@@ -1200,7 +1359,24 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
         item.can_download = Some(false);
         item.lock_data = Some(false);
         item.is_place_holder = Some(false);
-        if !hide_sources {
+        // Expose the IPTV group (M3U group-title / Xtream category) as a
+        // tag, so clients can group and filter channels by it. The tag
+        // filters and the parental tag policy match it in SQL the same way
+        // (`push_has_any_tag` in db/media.rs).
+        if let Some(group) = media
+            .external_ids
+            .iptv_group
+            .as_ref()
+            .filter(|g| !g.is_empty())
+            && !item
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(group))
+        {
+            item.tags
+                .push(group.clone());
+        }
+        if include_sources && !hide_sources {
             item.media_sources = Some(synced_media_sources(&media, |info| info));
         }
     }
@@ -1239,7 +1415,7 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
 
         let run_time_ticks = media
             .runtime
-            .and_then(|r| r.to_ticks(TickUnit::Seconds));
+            .and_then(|r| r.to_ticks(common::TickUnit::Seconds));
         let recording_id = media.id;
         // A recording is a finite file, played through its own recording
         // endpoint.
@@ -1249,7 +1425,7 @@ pub fn db_media_to_item(media: db::Media, hide_sources: bool) -> BaseItemDto {
             info.path = Some(format!("/livetv/liverecordings/{recording_id}/stream"));
             info
         };
-        if !hide_sources {
+        if include_sources && !hide_sources {
             item.media_sources = Some(synced_media_sources(&media, finite));
         }
         item.run_time_ticks = run_time_ticks;
@@ -1334,7 +1510,155 @@ pub struct RemoteSubtitleInfo {
 }
 
 #[cfg(test)]
-mod live_tv_source_tests {
+mod community_rating_tests {
+    use super::*;
+
+    fn media(
+        kind: db::MediaKind,
+        weighted: f64,
+        tmdb: Option<(f64, u32)>,
+    ) -> db::Media {
+        db::Media {
+            kind,
+            rating_audience: Some(weighted),
+            external_ratings: tmdb.map(|(score, votes)| db::ExternalRatings {
+                tmdb: Some(db::Rating {
+                    score,
+                    vote_count: Some(votes),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn episodes_show_the_provider_score() {
+        let episode = media(db::MediaKind::Episode, 6.57, Some((8.25, 22)));
+        assert_eq!(community_rating(&episode), Some(8.25));
+        assert_eq!(
+            db_media_to_item(episode, false, &db::Translations::none())
+                .community_rating,
+            Some(8.3)
+        );
+    }
+
+    #[test]
+    fn other_kinds_keep_the_stored_rating() {
+        let movie = media(db::MediaKind::Movie, 7.1, Some((8.0, 5)));
+        assert_eq!(community_rating(&movie), Some(7.1));
+    }
+
+    #[test]
+    fn episodes_without_a_provider_rating_keep_the_stored_one() {
+        let episode = media(db::MediaKind::Episode, 7.0, None);
+        assert_eq!(community_rating(&episode), Some(7.0));
+    }
+
+    #[test]
+    fn unvoted_episodes_have_no_rating() {
+        let episode = media(db::MediaKind::Episode, 6.5, Some((0.0, 0)));
+        assert_eq!(community_rating(&episode), None);
+    }
+}
+
+#[cfg(test)]
+mod stream_row_tests {
+    use super::*;
+
+    /// Android TV fetches `GET /Items/{mediaSourceId}` when a version is
+    /// picked and plays the source whose id equals the item's id. Without
+    /// `MediaSources` on that response the external player shows "No playable
+    /// items" and the built-in one has nothing to read.
+    #[test]
+    fn a_stream_row_carries_itself_as_its_only_media_source() {
+        let row = db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind: db::MediaKind::Stream,
+            title: "1080p WEB-DL".into(),
+            ..Default::default()
+        };
+        let mut media = row.clone();
+        media.sources = Some(vec![row.clone()]);
+
+        let item = db_media_to_item(media, false, &db::Translations::none());
+
+        let sources = item
+            .media_sources
+            .expect("a Stream row must carry MediaSources");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id, row.id);
+    }
+
+    #[test]
+    fn hidden_sources_stay_hidden_for_a_stream_row() {
+        let row = db::Media {
+            kind: db::MediaKind::Stream,
+            ..Default::default()
+        };
+        let mut media = row.clone();
+        media.sources = Some(vec![row]);
+
+        assert!(
+            db_media_to_item(media, true, &db::Translations::none())
+                .media_sources
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod channel_tag_tests {
+    use super::*;
+
+    fn channel(group: Option<&str>, tags: &[&str]) -> db::Media {
+        db::Media {
+            kind: db::MediaKind::TvChannel,
+            title: "News 24".into(),
+            tags: tags
+                .iter()
+                .map(|t| t.to_string())
+                .collect(),
+            external_ids: db::ExternalIds {
+                iptv_group: group.map(str::to_owned),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn tags(media: db::Media) -> Vec<String> {
+        db_media_to_item(media, false, &db::Translations::none()).tags
+    }
+
+    #[test]
+    fn a_channel_carries_its_iptv_group_as_a_tag() {
+        assert_eq!(tags(channel(Some("News"), &[])), vec!["News"]);
+    }
+
+    #[test]
+    fn the_group_is_added_once_next_to_existing_tags() {
+        assert_eq!(tags(channel(Some("News"), &["HD"])), vec!["HD", "News"]);
+        assert_eq!(tags(channel(Some("News"), &["News"])), vec!["News"]);
+        assert_eq!(tags(channel(Some("News"), &["news"])), vec!["news"]);
+    }
+
+    #[test]
+    fn a_channel_without_a_group_gets_no_tag() {
+        assert!(tags(channel(None, &[])).is_empty());
+        assert!(tags(channel(Some(""), &[])).is_empty());
+    }
+
+    #[test]
+    fn other_kinds_do_not_get_the_group_tag() {
+        let mut movie = channel(Some("News"), &[]);
+        movie.kind = db::MediaKind::Movie;
+        assert!(tags(movie).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dispatcharr_live_tv_source_tests {
     use super::*;
     use crate::stream::{StreamDescriptor, StreamInfo};
     use std::collections::HashMap;
@@ -1385,7 +1709,14 @@ mod live_tv_source_tests {
         assert_eq!(
             info.path
                 .as_deref(),
-            Some(format!("/stream/{}", s.id).as_str())
+            Some(
+                format!(
+                    "/stream/{}?token={}",
+                    s.id,
+                    crate::stream::stream_link_token(s.id)
+                )
+                .as_str()
+            )
         );
     }
 
@@ -1407,7 +1738,7 @@ mod live_tv_source_tests {
         let channel =
             parent(db::MediaKind::TvChannel, Some(vec![a.clone(), b.clone()]));
         let channel_id = channel.id;
-        let item = db_media_to_item(channel, false);
+        let item = db_media_to_item(channel, false, &db::Translations::none());
 
         let got = infos(&item);
         assert_eq!(got.len(), 2);
@@ -1430,7 +1761,14 @@ mod live_tv_source_tests {
             got[1]
                 .path
                 .as_deref(),
-            Some(format!("/stream/{}", b.id).as_str())
+            Some(
+                format!(
+                    "/stream/{}?token={}",
+                    b.id,
+                    crate::stream::stream_link_token(b.id)
+                )
+                .as_str()
+            )
         );
     }
 
@@ -1438,7 +1776,7 @@ mod live_tv_source_tests {
     fn channel_without_synced_versions_falls_back_to_a_single_source() {
         for sources in [None, Some(vec![])] {
             let channel = parent(db::MediaKind::TvChannel, sources);
-            let item = db_media_to_item(channel, false);
+            let item = db_media_to_item(channel, false, &db::Translations::none());
             let got = infos(&item);
             assert_eq!(got.len(), 1);
             assert_eq!(got[0].id, Uuid::from_u128(0xc0));
@@ -1467,7 +1805,7 @@ mod live_tv_source_tests {
             let mut rec = parent(db::MediaKind::Recording, versions);
             rec.runtime = runtime;
             let rec_id = rec.id;
-            let item = db_media_to_item(rec, false);
+            let item = db_media_to_item(rec, false, &db::Translations::none());
             let ticks = runtime.map(|s| s as i64 * 10_000_000);
             assert_eq!(item.run_time_ticks, ticks);
             let got = infos(&item);
@@ -1487,14 +1825,22 @@ mod live_tv_source_tests {
 
     #[test]
     fn recording_is_a_remote_deletable_video() {
-        let item = db_media_to_item(parent(db::MediaKind::Recording, None), false);
+        let item = db_media_to_item(
+            parent(db::MediaKind::Recording, None),
+            false,
+            &db::Translations::none(),
+        );
         assert_eq!(item.location_type, LocationType::Remote);
         assert_eq!(item.can_delete, Some(true));
         assert_eq!(item.can_download, Some(false));
         assert_eq!(item.media_type, MediaType::Video);
 
         // Channels, by contrast, are not deletable through the API.
-        let channel = db_media_to_item(parent(db::MediaKind::TvChannel, None), false);
+        let channel = db_media_to_item(
+            parent(db::MediaKind::TvChannel, None),
+            false,
+            &db::Translations::none(),
+        );
         assert_eq!(channel.can_delete, Some(false));
     }
 }

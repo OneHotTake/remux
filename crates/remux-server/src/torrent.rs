@@ -2,13 +2,15 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, Session, SessionOptions,
-    SessionPersistenceConfig, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig,
+    ListenerOptions, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState,
     api::{Api, TorrentIdOrHash},
-    dht::PersistentDhtConfig,
+    dht::DhtPersistenceConfig,
     http_api::HttpApi,
 };
-use tracing::{debug, warn};
+use librqbit_dualstack_sockets::{BindOpts, TcpListener};
+use tracing::{debug, info, warn};
 
 #[derive(Clone, Debug)]
 struct TorrentFile {
@@ -71,31 +73,21 @@ impl TorrentManager {
         disable_dht: bool,
         peer_port: Option<u16>,
     ) -> Result<Self> {
-        let session = Session::new_with_opts(
-            data_dir,
-            SessionOptions {
-                disable_dht,
-                disable_dht_persistence: disable_dht,
-                listen_port_range: peer_port.map(|p| p..p + 10),
-                persistence: Some(SessionPersistenceConfig::Json {
-                    folder: Some(cache_dir.join("rqbit")),
-                }),
-                dht_config: Some(PersistentDhtConfig {
-                    config_filename: Some(cache_dir.join("dht.json")),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )
-        .await?;
+        let session =
+            Self::start_session(data_dir, cache_dir, disable_dht, peer_port).await?;
 
         // None → let the OS pick a free ephemeral port.
         let bind_port = http_port.unwrap_or(0);
-        let listener =
-            tokio::net::TcpListener::bind(format!("127.0.0.1:{}", bind_port)).await?;
+        let listener = TcpListener::bind_tcp(
+            ([127, 0, 0, 1], bind_port).into(),
+            BindOpts {
+                request_dualstack: false,
+                ..Default::default()
+            },
+        )?;
 
         let bound_port = listener
-            .local_addr()?
+            .bind_addr()
             .port();
 
         let api = Api::new(session.clone(), None, None);
@@ -103,11 +95,69 @@ impl TorrentManager {
         tokio::spawn(http_api.make_http_api_and_run(listener, None));
 
         debug!(port = bound_port, "torrent HTTP server listening");
-        Ok(Self {
+        let manager = Self {
             session,
             http_port: bound_port,
             leases: Default::default(),
-        })
+        };
+        // Session persistence brings back the torrents that were still
+        // managed at shutdown. Nothing holds a lease on them, so they would
+        // keep their peers and downloads running against new streams until
+        // the daily cleanup task.
+        match manager
+            .delete_unused_with_files(&Default::default())
+            .await
+        {
+            Ok(0) => {}
+            Ok(count) => info!(count, "deleted torrents restored from the last run"),
+            Err(error) => warn!("failed to delete restored torrents: {error:#}"),
+        }
+        Ok(manager)
+    }
+
+    /// librqbit 9 listens on exactly one port, where 8 walked a range. Keep the
+    /// range so a taken port (another instance, parallel tests) moves on to
+    /// the next one instead of failing the whole session.
+    async fn start_session(
+        data_dir: PathBuf,
+        cache_dir: PathBuf,
+        disable_dht: bool,
+        peer_port: Option<u16>,
+    ) -> Result<Arc<Session>> {
+        const PEER_PORT_SPAN: u16 = 10;
+        let attempts = peer_port.map_or(1, |_| PEER_PORT_SPAN);
+        let mut last_error = None;
+        for offset in 0..attempts {
+            let options = SessionOptions {
+                dht: (!disable_dht).then(|| DhtSessionConfig {
+                    persistence: Some(DhtPersistenceConfig {
+                        config_filename: Some(cache_dir.join("dht.json")),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                listen: peer_port.map(|port| ListenerOptions {
+                    listen_addr: (
+                        std::net::Ipv6Addr::UNSPECIFIED,
+                        port.saturating_add(offset),
+                    )
+                        .into(),
+                    ..Default::default()
+                }),
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(cache_dir.join("rqbit")),
+                }),
+                ..Default::default()
+            };
+            match Session::new_with_opts(data_dir.clone(), options).await {
+                Ok(session) => return Ok(session),
+                Err(error) => {
+                    debug!(offset, "torrent session failed to start: {error:#}");
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.expect("at least one attempt"))
     }
 
     pub async fn acquire(self: &Arc<Self>, hash: &str) -> Arc<TorrentLease> {
@@ -241,18 +291,31 @@ impl TorrentManager {
             "resolving torrent"
         );
 
-        let response = self
-            .session
-            .add_torrent(AddTorrent::from_url(magnet), Some(stream_only_options()))
-            .await
-            .context("failed to add torrent")?;
-
-        let (torrent_id, handle) = match response {
-            AddTorrentResponse::Added(id, h) => (id, h),
-            AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
-            AddTorrentResponse::ListOnly(_) => {
-                anyhow::bail!("unexpected ListOnly response")
-            }
+        // Every range request of a stream lands here. librqbit's add_torrent
+        // only notices a torrent it already manages after it has fetched the
+        // metadata from peers again (0.3-1.8 s, more for season packs), so look
+        // the torrent up first.
+        let managed = librqbit::Magnet::parse(magnet)
+            .ok()
+            .and_then(|magnet| magnet.as_id20())
+            .and_then(|hash| {
+                self.session
+                    .get(TorrentIdOrHash::Hash(hash))
+            });
+        let (torrent_id, handle) = match managed {
+            Some(handle) => (handle.id(), handle),
+            None => match self
+                .session
+                .add_torrent(AddTorrent::from_url(magnet), Some(stream_only_options()))
+                .await
+                .context("failed to add torrent")?
+            {
+                AddTorrentResponse::Added(id, h) => (id, h),
+                AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
+                AddTorrentResponse::ListOnly(_) => {
+                    anyhow::bail!("unexpected ListOnly response")
+                }
+            },
         };
 
         tokio::time::timeout(Duration::from_secs(30), handle.wait_until_initialized())
@@ -750,6 +813,95 @@ fn parse_file_idx_param(magnet: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn resolving_a_managed_torrent_does_not_fetch_its_metadata_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TorrentManager::new(
+            dir.path()
+                .join("data"),
+            dir.path()
+                .join("cache"),
+            None,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        manager.session.add_torrent(
+            AddTorrent::from_bytes(&b"d4:infod6:lengthi1e4:name5:x.mkv12:piece lengthi16384e6:pieces20:....................ee"[..]),
+            Some(AddTorrentOptions { paused: true, disable_trackers: true, ..Default::default() }),
+        ).await.unwrap();
+        let hash = Api::new(
+            manager
+                .session
+                .clone(),
+            None,
+            None,
+        )
+        .api_torrent_list()
+        .torrents[0]
+            .info_hash
+            .clone();
+
+        // With DHT off and no trackers, fetching the metadata from peers
+        // would never finish.
+        let url = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.resolve_url(&format!("magnet:?xt=urn:btih:{hash}")),
+        )
+        .await
+        .expect("resolve_url fetched the metadata of a managed torrent")
+        .unwrap();
+        assert!(url.ends_with("/stream/0"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn restart_deletes_torrents_restored_from_the_last_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            TorrentManager::new(
+                dir.path()
+                    .join("data"),
+                dir.path()
+                    .join("cache"),
+                None,
+                true,
+                None,
+            )
+        };
+        let list = |manager: &TorrentManager| {
+            Api::new(
+                manager
+                    .session
+                    .clone(),
+                None,
+                None,
+            )
+            .api_torrent_list()
+            .torrents
+            .len()
+        };
+
+        let manager = start()
+            .await
+            .unwrap();
+        manager.session.add_torrent(
+            AddTorrent::from_bytes(&b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:....................ee"[..]),
+            Some(AddTorrentOptions { paused: true, disable_trackers: true, ..Default::default() }),
+        ).await.unwrap();
+        assert_eq!(list(&manager), 1);
+        manager
+            .session
+            .stop()
+            .await;
+        drop(manager);
+
+        let manager = start()
+            .await
+            .unwrap();
+        assert_eq!(list(&manager), 0);
+    }
 
     #[tokio::test]
     async fn cleanup_waits_for_sessions_and_readers_and_respects_reacquisition() {

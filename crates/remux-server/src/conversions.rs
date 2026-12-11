@@ -1,7 +1,7 @@
 use crate::{
     addons::SubtitleInfo,
     api, common,
-    common::{ToRunTimeTicks, get_uuid},
+    common::ToRunTimeTicks,
     db,
     playback::probe::{
         StreamMeta, display_title_audio, display_title_subtitle, display_title_video,
@@ -10,10 +10,7 @@ use crate::{
     stream::StreamDescriptor,
 };
 use anyhow::Result;
-use std::{
-    collections::HashMap,
-    convert::{TryFrom, TryInto},
-};
+use std::{collections::HashMap, convert::TryFrom};
 use tracing::warn;
 
 // Heuristic metadata fallback for remote source URLs when ffprobe metadata is
@@ -51,10 +48,6 @@ pub(crate) struct FilenameProbeGuess {
     pub media_streams: Vec<api::MediaStream>,
 }
 
-fn map_hunch_video_codec(s: &str) -> Option<String> {
-    remux_sdks::remux::VideoCodec::parse_known(s).map(|c| c.to_string())
-}
-
 fn map_hunch_audio_codec(s: &str) -> Option<String> {
     remux_sdks::remux::AudioCodec::parse_known(s).map(|c| c.to_string())
 }
@@ -84,15 +77,43 @@ fn parse_channel_count(s: &str) -> Option<i64> {
     )
 }
 
-fn hunch_video_range_type(other: &[&str]) -> Option<api::VideoRangeType> {
-    other
-        .iter()
-        .find_map(|&o| match o {
-            "Dolby Vision" => Some(api::VideoRangeType::Dovi),
-            "HDR10+" => Some(api::VideoRangeType::Hdr10Plus),
-            "HDR10" => Some(api::VideoRangeType::Hdr10),
-            _ => None,
-        })
+/// The dynamic range a release name implies. A Dolby Vision name is read the
+/// way releases are labelled, so it gets the profile Jellyfin would name:
+/// "DV" with "HDR10" (or "HDR") is a profile 8 file with an HDR10 base layer,
+/// "DV" with "HDR10+" the same with HDR10+ metadata, and "DV" alone a profile
+/// 5 file (`DOVI`). A Dolby Vision Blu-ray remux keeps the disc's profile 7, an
+/// HDR10 base layer with an enhancement layer (and HDR10+ when named); a
+/// Blu-ray encode drops the enhancement layer, so its HDR tags decide as for a
+/// web release. Calling every one of
+/// them `DOVI` made a client that turns down only profile 5 transcode files
+/// it plays (#604). A real probe replaces the guess.
+fn hunch_video_range_type(
+    other: &[&str],
+    source: Option<&str>,
+) -> Option<api::VideoRangeType> {
+    let has = |tag: &str| other.contains(&tag);
+    if has("Dolby Vision") {
+        let blu_ray_remux =
+            has("Remux") && source.is_some_and(|s| s.contains("Blu-ray"));
+        return Some(if blu_ray_remux && has("HDR10+") {
+            api::VideoRangeType::DoviWithElHdr10Plus
+        } else if blu_ray_remux {
+            api::VideoRangeType::DoviWithEl
+        } else if has("HDR10+") {
+            api::VideoRangeType::DoviWithHdr10Plus
+        } else if has("HDR10") {
+            api::VideoRangeType::DoviWithHdr10
+        } else {
+            api::VideoRangeType::Dovi
+        });
+    }
+    if has("HDR10+") {
+        Some(api::VideoRangeType::Hdr10Plus)
+    } else if has("HDR10") {
+        Some(api::VideoRangeType::Hdr10)
+    } else {
+        None
+    }
 }
 
 /// Coarse `VideoRange` companion for `VideoRangeType`, mirroring how the real
@@ -101,7 +122,9 @@ fn hunch_video_range_type(other: &[&str]) -> Option<api::VideoRangeType> {
 /// mean SDR, it just means hunch found nothing, so it stays `None` (unknown).
 fn video_range_from_type(t: Option<&api::VideoRangeType>) -> Option<api::VideoRange> {
     match t? {
-        api::VideoRangeType::Sdr => Some(api::VideoRange::Sdr),
+        api::VideoRangeType::Sdr | api::VideoRangeType::DoviWithSdr => {
+            Some(api::VideoRange::Sdr)
+        }
         api::VideoRangeType::Other => Some(api::VideoRange::Other),
         _ => Some(api::VideoRange::Hdr),
     }
@@ -111,14 +134,18 @@ pub(crate) fn guess_media_source_from_filename(filename: &str) -> FilenameProbeG
     let parsed = hunch::hunch(filename);
     let mut media_streams = Vec::new();
 
-    let video_codec = parsed
+    let codec = parsed
         .video_codec()
-        .and_then(map_hunch_video_codec);
-    let (width, height) = crate::db::min_screen_size(&parsed)
+        .and_then(remux_sdks::remux::VideoCodec::parse_known);
+    let video_codec = codec
+        .as_ref()
+        .map(ToString::to_string);
+    let (width, height) = crate::db::normalized_screen_size(&parsed, filename)
+        .as_deref()
         .and_then(screen_size_to_dimensions)
         .map(|(w, h)| (Some(w), Some(h)))
         .unwrap_or((None, None));
-    let video_range_type = hunch_video_range_type(&parsed.other());
+    let video_range_type = hunch_video_range_type(&parsed.other(), parsed.source());
     let bit_depth = parsed
         .color_depth()
         .and_then(|s| {
@@ -126,6 +153,15 @@ pub(crate) fn guess_media_source_from_filename(filename: &str) -> FilenameProbeG
                 .parse::<i64>()
                 .ok()
         });
+    // 10-bit HEVC and H.264 are coded in their 10-bit profiles, which device
+    // profiles check by name (named here as ffprobe names them). Without one,
+    // a guessed 10-bit stream passes on a client that lists only the 8-bit
+    // profile and can outrank a version that plays directly.
+    let profile = match (&codec, bit_depth) {
+        (Some(remux_sdks::remux::VideoCodec::Hevc), Some(10)) => Some("Main 10"),
+        (Some(remux_sdks::remux::VideoCodec::H264), Some(10)) => Some("High 10"),
+        _ => None,
+    };
 
     if video_codec.is_some()
         || width.is_some()
@@ -137,24 +173,25 @@ pub(crate) fn guess_media_source_from_filename(filename: &str) -> FilenameProbeG
             codec: video_codec.as_deref(),
             width,
             height,
-            video_range: video_range.as_ref(),
+            video_range_type: video_range_type.as_ref(),
             ..Default::default()
         });
         media_streams.push(api::MediaStream {
             index: 0,
-            type_: Some(api::MediaStreamType::Video),
+            type_: api::MediaStreamType::Video,
             codec: video_codec,
             width,
             height,
             video_range,
             video_range_type,
             bit_depth,
+            profile: profile.map(str::to_string),
             display_title,
             // Never flag a filename guess as the container's default stream —
             // resolve_default_streams() falls back to the first is_default
             // stream, which would otherwise stamp DefaultAudioStreamIndex from
             // pure guesswork.
-            is_default: Some(false),
+            is_default: false,
             ..Default::default()
         });
     }
@@ -173,11 +210,11 @@ pub(crate) fn guess_media_source_from_filename(filename: &str) -> FilenameProbeG
         });
         media_streams.push(api::MediaStream {
             index: media_streams.len() as i64,
-            type_: Some(api::MediaStreamType::Audio),
+            type_: api::MediaStreamType::Audio,
             codec: audio_codec,
             channels,
             display_title,
-            is_default: Some(false),
+            is_default: false,
             ..Default::default()
         });
     }
@@ -417,11 +454,18 @@ impl From<db::Media> for api::MediaSourceInfo {
             .probe_data
             .as_ref()
             .and_then(|p| p.size);
+        let media_attachments = source
+            .probe_data
+            .as_ref()
+            .and_then(|p| {
+                p.media_attachments
+                    .clone()
+            });
         let mut media_streams = source
             .probe_data
             .map(|mut p| {
                 for s in &mut p.media_streams {
-                    if matches!(s.type_, Some(api::MediaStreamType::Subtitle)) {
+                    if matches!(s.type_, api::MediaStreamType::Subtitle) {
                         s.is_text_subtitle_stream = s.is_text_subtitle_stream();
                     }
                 }
@@ -432,10 +476,13 @@ impl From<db::Media> for api::MediaSourceInfo {
         // Derive display_title for any stream that doesn't have one yet.
         // This covers streams loaded from RemuxDB probe data where only raw
         // track facts are stored; FFprobe-sourced streams may already have it.
+        // A video title is always rebuilt, as it comes from the stream's facts
+        // alone and probe data stored earlier carries an older wording.
         for stream in &mut media_streams {
             if stream
                 .display_title
                 .is_some()
+                && stream.type_ != api::MediaStreamType::Video
             {
                 continue;
             }
@@ -455,10 +502,10 @@ impl From<db::Media> for api::MediaSourceInfo {
                     .as_deref(),
                 width: stream.width,
                 height: stream.height,
-                video_range: None,
-                is_default: stream
-                    .is_default
-                    .unwrap_or(false),
+                video_range_type: stream
+                    .video_range_type
+                    .as_ref(),
+                is_default: stream.is_default,
                 is_forced: stream.is_forced,
                 is_external: stream.is_external,
                 is_hearing_impaired: stream.is_hearing_impaired,
@@ -467,9 +514,9 @@ impl From<db::Media> for api::MediaSourceInfo {
                     .as_deref(),
             };
             stream.display_title = match stream.type_ {
-                Some(api::MediaStreamType::Video) => display_title_video(&meta),
-                Some(api::MediaStreamType::Audio) => display_title_audio(&meta),
-                Some(api::MediaStreamType::Subtitle) => display_title_subtitle(&meta),
+                api::MediaStreamType::Video => display_title_video(&meta),
+                api::MediaStreamType::Audio => display_title_audio(&meta),
+                api::MediaStreamType::Subtitle => display_title_subtitle(&meta),
                 _ => None,
             };
         }
@@ -479,10 +526,10 @@ impl From<db::Media> for api::MediaSourceInfo {
         // don't reject unprobed tracks outright.
         if source.kind == db::MediaKind::Track && media_streams.is_empty() {
             media_streams = vec![api::MediaStream {
-                type_: Some(api::MediaStreamType::Audio),
+                type_: api::MediaStreamType::Audio,
                 codec: Some("aac".to_string()),
                 channels: Some(2),
-                is_default: Some(true),
+                is_default: true,
                 display_title: Some("Audio".to_string()),
                 index: 0,
                 ..Default::default()
@@ -508,6 +555,7 @@ impl From<db::Media> for api::MediaSourceInfo {
             bitrate: probe_bitrate,
             size: probe_size,
             media_streams,
+            media_attachments,
             // `default_audio_stream_index` / `default_subtitle_stream_index` are
             // derived per request via `MediaSourceInfo::resolve_default_streams`;
             // stored probe data never carries them.
@@ -549,9 +597,15 @@ impl TryFrom<stremio::Episode> for db::Media {
             runtime: meta
                 .runtime
                 .map(|d| d.num_seconds()),
+            // Cinemeta sends an empty overview for most episodes of daily
+            // shows, so an empty one falls through to the description.
             description: meta
                 .overview
-                .or(meta.description),
+                .and_then(|o| db::NonEmptyString::try_new(o).ok())
+                .or_else(|| {
+                    meta.description
+                        .and_then(|d| db::NonEmptyString::try_new(d).ok())
+                }),
             rating_audience: meta.rating,
             ..Default::default()
         };
@@ -559,6 +613,33 @@ impl TryFrom<stremio::Episode> for db::Media {
             media.set_image(db::ImageKind::Primary, url);
         }
         Ok(media)
+    }
+}
+
+/// Converts a subtitle attached directly to a Stremio `Stream` response
+/// (`StreamInfo.subtitles`, one release's own bundled subs — not the
+/// dedicated subtitle-provider-addon fetch, which already produces
+/// `SubtitleInfo` directly) into the same `SubtitleInfo` shape
+/// `append_external_subtitles` already knows how to surface.
+pub fn stremio_subtitle_to_subtitle_info(sub: &stremio::Subtitle) -> SubtitleInfo {
+    SubtitleInfo {
+        id: sub
+            .id
+            .clone(),
+        url: Some(StreamDescriptor::http(
+            sub.url
+                .clone(),
+        )),
+        lang: sub
+            .lang
+            .clone(),
+        is_forced: false,
+        is_hi: false,
+        filename: sub
+            .subtitle_file_name
+            .clone(),
+        from_trusted: sub.from_trusted,
+        ai_translated: sub.ai_translated,
     }
 }
 
@@ -587,7 +668,7 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
     };
     api::MediaStream {
         index: 0,
-        type_: Some(api::MediaStreamType::Subtitle),
+        type_: api::MediaStreamType::Subtitle,
         codec: Some(codec.to_string()),
         language: sub
             .lang
@@ -599,7 +680,7 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
                 .unwrap_or_else(|| "und".into());
             format!("{} - {} - External", lang, codec.to_uppercase())
         }),
-        is_default: Some(false),
+        is_default: false,
         is_forced: sub.is_forced,
         is_hearing_impaired: sub.is_hi,
         is_external: true,
@@ -616,36 +697,6 @@ pub fn subtitle_to_media_stream(sub: &SubtitleInfo) -> api::MediaStream {
         localized_external: Some("External".to_string()),
         localized_hearing_impaired: Some("Hearing Impaired".to_string()),
         ..Default::default()
-    }
-}
-
-pub fn stream_into_media_source_info(
-    id: String,
-    jellyfin_media_type: api::MediaType,
-    stream: stremio::Stream,
-) -> api::MediaSourceInfo {
-    let id = get_uuid();
-    api::MediaSourceInfo {
-        id: id.clone(),
-        e_tag: id.clone(),
-        path: stream.url,
-        protocol: api::MediaProtocol::File,
-        supports_transcoding: false,
-        supports_direct_stream: true,
-        supports_direct_play: true,
-        is_remote: false,
-        name: stream
-            .name
-            .clone(),
-        ..Default::default()
-    }
-}
-
-fn to_option_bool(flag: i64) -> Option<bool> {
-    match flag {
-        1 => Some(true),
-        0 => Some(false),
-        _ => None,
     }
 }
 
@@ -838,6 +889,29 @@ fn srt_timestamp_to_ticks(ts: &str) -> Option<i64> {
 mod tests {
     use super::*;
 
+    /// Cinemeta sends an empty overview for most episodes of daily shows: that
+    /// is no overview, and the description is used instead.
+    #[test]
+    fn an_empty_stremio_overview_is_no_overview() {
+        let episode = |v: serde_json::Value| {
+            db::Media::try_from(serde_json::from_value::<stremio::Episode>(v).unwrap())
+                .unwrap()
+                .description
+                .map(String::from)
+        };
+        let base = serde_json::json!({ "id": "tt1:1:1", "name": "Ep", "season": 1, "episode": 1 });
+        let mut v = base.clone();
+        v["overview"] = "".into();
+        assert_eq!(episode(v), None);
+        let mut v = base.clone();
+        v["overview"] = "".into();
+        v["description"] = "From description.".into();
+        assert_eq!(episode(v).as_deref(), Some("From description."));
+        let mut v = base;
+        v["overview"] = "Text.".into();
+        assert_eq!(episode(v).as_deref(), Some("Text."));
+    }
+
     #[test]
     fn guess_media_source_from_filename_parses_full_release_tags() {
         let guess = guess_media_source_from_filename(
@@ -853,7 +927,7 @@ mod tests {
         );
 
         let video = &guess.media_streams[0];
-        assert_eq!(video.type_, Some(api::MediaStreamType::Video));
+        assert_eq!(video.type_, api::MediaStreamType::Video);
         assert_eq!(
             video
                 .codec
@@ -866,19 +940,18 @@ mod tests {
         assert_eq!(video.video_range_type, Some(api::VideoRangeType::Hdr10));
         assert_eq!(video.video_range, Some(api::VideoRange::Hdr));
         assert_eq!(
-            video.is_default,
-            Some(false),
+            video.is_default, false,
             "a filename guess must never be flagged as the container default"
         );
         assert_eq!(
             video
                 .display_title
                 .as_deref(),
-            Some("4K HEVC Hdr")
+            Some("4K HEVC HDR10")
         );
 
         let audio = &guess.media_streams[1];
-        assert_eq!(audio.type_, Some(api::MediaStreamType::Audio));
+        assert_eq!(audio.type_, api::MediaStreamType::Audio);
         assert_eq!(
             audio
                 .codec
@@ -887,8 +960,7 @@ mod tests {
         );
         assert_eq!(audio.channels, Some(8));
         assert_eq!(
-            audio.is_default,
-            Some(false),
+            audio.is_default, false,
             "a filename guess must never be flagged as the container default"
         );
         assert_eq!(
@@ -896,6 +968,78 @@ mod tests {
                 .display_title
                 .as_deref(),
             Some("DTS - 7.1")
+        );
+    }
+
+    /// Jellyfin Web lists HEVC with `VideoProfile` "main" only when the browser
+    /// can't decode Main 10. Ranked on filename guesses, the 10-bit x265
+    /// version must not outrank the x264 one that plays directly.
+    #[test]
+    fn a_guessed_10_bit_version_ranks_below_one_the_browser_plays() {
+        use crate::device_profile::SourceRankingContext;
+        use remux_sdks::remux::{
+            CodecProfile, CodecProfileType, DeviceProfile, DirectPlayProfile,
+            DlnaProfileType, EmbeddedSubtitleHandling, ProfileCondition,
+            ProfileConditionProperty, ProfileConditionType, SortMediaSourcesMode,
+            VideoCodec, VideoContainer,
+        };
+        let profile = DeviceProfile {
+            direct_play_profiles: vec![DirectPlayProfile {
+                container: Some(vec![VideoContainer::Mkv]),
+                video_codec: Some(vec![VideoCodec::H264, VideoCodec::Hevc]),
+                type_: Some(DlnaProfileType::Video),
+                ..Default::default()
+            }],
+            codec_profiles: vec![CodecProfile {
+                type_: Some(CodecProfileType::Video),
+                codec: Some(vec!["hevc".to_string()]),
+                conditions: vec![ProfileCondition {
+                    condition: Some(ProfileConditionType::EqualsAny),
+                    property: Some(ProfileConditionProperty::VideoProfile),
+                    value: Some("main".to_string()),
+                    is_required: Some(false),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ranking = SourceRankingContext {
+            permissions: Default::default(),
+            mode: SortMediaSourcesMode::Best,
+            device_profile: Some(&profile),
+            is_4k_capable: false,
+            subtitle_mode: EmbeddedSubtitleHandling::Burn,
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+        let guessed = |filename: &str| {
+            let guess = guess_media_source_from_filename(filename);
+            api::MediaSourceInfo {
+                container: Some(VideoContainer::Mkv),
+                media_streams: guess.media_streams,
+                ..Default::default()
+            }
+        };
+        let x265 =
+            guessed("Your.Name.2016.GERMAN.ML.1080p.BD.Opus.5.1.10bit.x265-PHTM.mkv");
+        let x264 = guessed("Your.Name.German.DL.1080p.BluRay.x264-EmpireHD.mkv");
+
+        assert_eq!(
+            x265.media_streams[0]
+                .profile
+                .as_deref(),
+            Some("Main 10")
+        );
+        assert!(ranking.sort_key(&x264, false) > ranking.sort_key(&x265, false));
+        assert_eq!(
+            guessed("Show.S01E01.1080p.BluRay.10bit.x264-GRP.mkv").media_streams[0]
+                .profile
+                .as_deref(),
+            Some("High 10")
+        );
+        assert_eq!(
+            x264.media_streams[0].profile, None,
+            "an 8-bit or unknown depth says nothing about the profile"
         );
     }
 
@@ -907,8 +1051,13 @@ mod tests {
         let guess = guess_media_source_from_filename(
             "Movie.2023.1080p.WEB-DL.x264.AAC.5.1-GROUP.mp4",
         );
+        // Tagged as `apply_filename_guess` tags it.
         let mut info = api::MediaSourceInfo {
             media_streams: guess.media_streams,
+            remux: Some(remux_sdks::remux::MediaSourceRemuxInfo {
+                source: Some(api::ProbeOrigin::FilenameGuess),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         info.resolve_default_streams(
@@ -932,6 +1081,58 @@ mod tests {
                 .media_streams
                 .is_empty()
         );
+    }
+
+    /// A Dolby Vision name gets the profile its labels imply, not always
+    /// `DOVI` (profile 5), which a client that turns down only profile 5
+    /// transcodes (#604).
+    #[test]
+    fn dolby_vision_names_get_the_profile_their_labels_imply() {
+        let range = |name: &str| {
+            guess_media_source_from_filename(name)
+                .media_streams
+                .into_iter()
+                .find(|s| s.type_ == api::MediaStreamType::Video)
+                .and_then(|v| v.video_range_type)
+        };
+        use api::VideoRangeType as R;
+        for (name, expected) in [
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HDR10.H.265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.WEB-DL.DV.HDR.H.265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.WEB-DL.Dolby.Vision.HDR10.HEVC-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            (
+                "Movie.2023.2160p.NF.WEB-DL.DDP5.1.Atmos.DV.H.265-GRP.mkv",
+                R::Dovi,
+            ),
+            (
+                "Movie.2023.2160p.UHD.BluRay.REMUX.DV.HEVC.TrueHD-GRP.mkv",
+                R::DoviWithEl,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1-GRP.mkv",
+                R::DoviWithEl,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.REMUX.DV.HDR10+.HEVC.TrueHD.7.1-GRP.mkv",
+                R::DoviWithElHdr10Plus,
+            ),
+            (
+                "Movie.2023.2160p.BluRay.DV.HDR10.x265-GRP.mkv",
+                R::DoviWithHdr10,
+            ),
+            ("Movie.2023.2160p.WEB-DL.HDR10.H.265-GRP.mkv", R::Hdr10),
+        ] {
+            assert_eq!(range(name), Some(expected), "{name}");
+        }
     }
 
     #[test]
@@ -1029,7 +1230,7 @@ mod tests {
             ..Default::default()
         };
         let real_stream = api::MediaStream {
-            type_: Some(api::MediaStreamType::Video),
+            type_: api::MediaStreamType::Video,
             codec: Some("av1".to_string()),
             ..Default::default()
         };

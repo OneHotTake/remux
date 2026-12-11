@@ -1,4 +1,5 @@
 use crate::{
+    addons::CatalogCompleteness,
     sdks,
     sdks::{CachedEndpoint, ClientError, Endpoint, WithExtraQuery},
 };
@@ -8,6 +9,7 @@ use futures::{
     stream::{self, Stream, StreamExt},
 };
 use std::{
+    collections::HashSet,
     pin::Pin,
     time::{Duration, Instant},
 };
@@ -85,7 +87,7 @@ impl StremioService {
         &self,
         media_type: sdks::stremio::MediaType,
         id: impl Into<String>,
-    ) -> Result<sdks::stremio::Meta> {
+    ) -> Result<Option<sdks::stremio::Meta>> {
         Ok(self
             .client
             .execute(
@@ -104,7 +106,8 @@ impl StremioService {
                 .should_cache(|response: &sdks::stremio::MetaResponse| {
                     (!response
                         .meta
-                        .is_error())
+                        .as_ref()
+                        .is_some_and(|m| m.is_error()))
                     .then_some(Duration::from_secs(3600))
                 }),
             )
@@ -142,6 +145,9 @@ impl StremioService {
             .metas)
     }
 
+    /// Not cached here: `AddonService::refresh_streams` asks only once an
+    /// addon's list is older than the server's `stream_ttl_secs`, and a
+    /// response cache would hand back that same old list.
     pub async fn get_streams(
         &self,
         media_type: sdks::stremio::MediaType,
@@ -149,13 +155,10 @@ impl StremioService {
     ) -> Result<Vec<sdks::stremio::Stream>> {
         Ok(self
             .client
-            .execute(
-                self.ep(sdks::stremio::StreamEndpoint {
-                    kind: media_type,
-                    id: id.into(),
-                })
-                .with_cache(Duration::from_secs(300)),
-            )
+            .execute(self.ep(sdks::stremio::StreamEndpoint {
+                kind: media_type,
+                id: id.into(),
+            }))
             .await?
             .streams)
     }
@@ -166,6 +169,8 @@ impl StremioService {
         imdb_id: &str,
         season: Option<i64>,
         episode: Option<i64>,
+        filename: Option<String>,
+        video_size: Option<i64>,
     ) -> Result<Vec<sdks::stremio::Subtitle>> {
         Ok(self
             .client
@@ -175,11 +180,64 @@ impl StremioService {
                     imdb_id: imdb_id.to_string(),
                     season,
                     episode,
+                    filename,
+                    video_size,
                 })
                 .with_cache(Duration::from_secs(86_400)),
             )
             .await?
             .subtitles)
+    }
+
+    pub async fn get_guide(
+        &self,
+        catalog_id: &str,
+        date: chrono::NaiveDate,
+        supports_skip: bool,
+    ) -> Result<Vec<sdks::stremio::GuideChannel>> {
+        let mut channels = Vec::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .client
+                .execute(self.ep(sdks::stremio::GuideEndpoint {
+                    catalog_id: catalog_id.to_owned(),
+                    date,
+                    skip: (offset != 0).then_some(offset),
+                }))
+                .await;
+            // Some addons end their pages with a 404 instead of an empty page.
+            let page = match page {
+                Ok(page) => page.metas_detailed,
+                Err(e) if offset != 0 && is_404(&e) => break,
+                Err(e) => return Err(e.into()),
+            };
+            if page.is_empty() {
+                break;
+            }
+            offset += page.len();
+            let previous_len = channels.len();
+            channels.extend(
+                page.into_iter()
+                    .filter(|channel| {
+                        seen.insert(
+                            channel
+                                .id
+                                .clone(),
+                        )
+                    }),
+            );
+            if !supports_skip {
+                break;
+            }
+            if channels.len() == previous_len {
+                return Err(anyhow!(
+                    "Stremio guide pagination stopped advancing at offset {offset}"
+                ));
+            }
+        }
+        Ok(channels)
     }
 
     pub async fn get_catalog_stream(
@@ -188,7 +246,11 @@ impl StremioService {
         id: String,
         supports_skip: bool,
         page_concurrency: usize,
-    ) -> Result<Pin<Box<dyn Stream<Item = sdks::stremio::Meta> + Send>>> {
+    ) -> Result<(
+        Pin<Box<dyn Stream<Item = sdks::stremio::Meta> + Send>>,
+        CatalogCompleteness,
+    )> {
+        let completeness = CatalogCompleteness::default();
         let client = self
             .client
             .clone();
@@ -222,7 +284,7 @@ impl StremioService {
             "catalog first page"
         );
         if page_size == 0 || !supports_skip {
-            return Ok(Box::pin(stream::iter(first_page.metas)));
+            return Ok((Box::pin(stream::iter(first_page.metas)), completeness));
         }
 
         let first = stream::once(future::ready(Ok(first_page)));
@@ -340,7 +402,9 @@ impl StremioService {
             // downstream, so the 404-vs-error distinction has to happen here — by
             // the time a later `filter_map`/`map` would see the `Err`, take_while
             // has already stopped the stream without it.
-            .take_while(|result| {
+            .take_while({
+                let completeness = completeness.clone();
+                move |result| {
                 future::ready(match result {
                     Ok(response) => !response
                         .metas
@@ -356,9 +420,13 @@ impl StremioService {
                             "stopping catalog pagination due to unexpected error: {}",
                             e
                         );
+                        // Not the end of the catalog: whatever was imported so
+                        // far is a truncated set and must not drive removals.
+                        completeness.mark_incomplete();
                         false
                     }
                 })
+                }
             })
             .filter_map(|result| async move {
                 match result {
@@ -368,13 +436,126 @@ impl StremioService {
             })
             .flatten();
 
-        Ok(Box::pin(pages))
+        Ok((Box::pin(pages), completeness))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_epg_reads_dated_pages_and_advances_by_channel_count() {
+        let server = httpmock::MockServer::start();
+        let first = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.json_body(serde_json::json!({"metasDetailed": [{
+                "id": "station:one",
+                "videos": [{
+                    "id": "evening-news",
+                    "title": "Evening News",
+                    "startTime": "2026-11-30T20:00:00Z",
+                    "endTime": "2026-11-30T20:30:00Z"
+                }, {
+                    "id": "bad-timestamp",
+                    "title": "Unscheduled",
+                    "startTime": "not a timestamp",
+                    "endTime": "2026-11-30T21:00:00Z"
+                }]
+            }]}));
+        });
+        let second = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30&skip=1.json");
+            then.json_body(serde_json::json!({"metasDetailed": []}));
+        });
+        let svc = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let pages = svc
+            .get_guide("channels", date, true)
+            .await
+            .unwrap();
+
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].id, "station:one");
+        assert_eq!(
+            pages[0].videos[0]
+                .title
+                .as_deref(),
+            Some("Evening News")
+        );
+        assert!(
+            pages[0].videos[1]
+                .start_time
+                .is_none()
+        );
+        first.assert_hits(1);
+        second.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn native_epg_404_after_first_page_ends_the_guide() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.json_body(
+                serde_json::json!({"metasDetailed": [{"id": "station:one"}]}),
+            );
+        });
+        let past_end = server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30&skip=1.json");
+            then.status(404);
+        });
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let channels = service
+            .get_guide("channels", date, true)
+            .await
+            .unwrap();
+
+        assert_eq!(channels.len(), 1);
+        past_end.assert_hits(1);
+    }
+
+    #[tokio::test]
+    async fn native_epg_first_page_404_is_an_error() {
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/catalog/tv/channels/date=2026-11-30.json");
+            then.status(404);
+        });
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(
+            service
+                .get_guide("channels", date, true)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn native_epg_repeated_page_is_not_a_complete_guide() {
+        let server = httpmock::MockServer::start();
+        for path in [
+            "/catalog/tv/channels/date=2026-11-30.json",
+            "/catalog/tv/channels/date=2026-11-30&skip=1.json",
+        ] {
+            server.mock(|when, then| {
+                when.path(path);
+                then.json_body(
+                    serde_json::json!({"metasDetailed": [{"id": "station:one"}]}),
+                );
+            });
+        }
+        let service = StremioService::from_url(&server.base_url()).unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        assert!(
+            service
+                .get_guide("channels", date, true)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn is_404_matches_only_404_status() {
@@ -407,9 +588,24 @@ mod tests {
         });
     }
 
+    async fn collect_catalog(
+        svc: &StremioService,
+    ) -> (Vec<String>, CatalogCompleteness) {
+        let (stream, completeness) = svc
+            .get_catalog_stream("movie".to_string(), "test".to_string(), true, 3)
+            .await
+            .unwrap();
+        let names: Vec<String> = stream
+            .map(|m| m.id)
+            .collect()
+            .await;
+        (names, completeness)
+    }
+
     /// Regression test for the take_while/filter_map bug: take_while drops the
     /// first item it rejects instead of passing it downstream, so a 404 on page
-    /// 2 must still yield page 1's items and stop cleanly there.
+    /// 2 must still yield page 1's items and stop cleanly there. A 404 is the
+    /// normal end of the catalog, so the result stays complete.
     #[tokio::test]
     async fn get_catalog_stream_stops_cleanly_on_404() {
         let server = httpmock::MockServer::start();
@@ -420,23 +616,30 @@ mod tests {
         });
 
         let svc = StremioService::from_url(&server.base_url()).unwrap();
-        let stream = svc
-            .get_catalog_stream("movie".to_string(), "test".to_string(), true, 3)
-            .await
-            .unwrap();
-        let names: Vec<String> = stream
-            .map(|m| m.id)
-            .collect()
-            .await;
+        let (names, completeness) = collect_catalog(&svc).await;
 
         assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+        assert!(completeness.is_complete());
     }
 
-    /// Same as above but for a non-404 error (5xx) — must still stop cleanly
-    /// rather than hang or panic, even though it's not the expected
-    /// end-of-catalog signal.
+    /// An empty page is also a normal end of catalog.
     #[tokio::test]
-    async fn get_catalog_stream_stops_cleanly_on_non_404_error() {
+    async fn get_catalog_stream_is_complete_after_an_empty_page() {
+        let server = httpmock::MockServer::start();
+        mock_page(&server, "/catalog/movie/test.json", &["a", "b"]);
+        mock_page(&server, "/catalog/movie/test/skip=2.json", &[]);
+
+        let svc = StremioService::from_url(&server.base_url()).unwrap();
+        let (names, completeness) = collect_catalog(&svc).await;
+
+        assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+        assert!(completeness.is_complete());
+    }
+
+    /// A 5xx on a later page still stops cleanly with the items so far, but
+    /// is flagged incomplete so the importer won't remove unseen members.
+    #[tokio::test]
+    async fn get_catalog_stream_is_incomplete_on_non_404_error() {
         let server = httpmock::MockServer::start();
         mock_page(&server, "/catalog/movie/test.json", &["a", "b"]);
         server.mock(|when, then| {
@@ -445,15 +648,27 @@ mod tests {
         });
 
         let svc = StremioService::from_url(&server.base_url()).unwrap();
-        let stream = svc
-            .get_catalog_stream("movie".to_string(), "test".to_string(), true, 3)
-            .await
-            .unwrap();
-        let names: Vec<String> = stream
-            .map(|m| m.id)
-            .collect()
-            .await;
+        let (names, completeness) = collect_catalog(&svc).await;
 
         assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+        assert!(!completeness.is_complete());
+    }
+
+    /// A page that isn't a catalog response at all is a failure, not an end.
+    #[tokio::test]
+    async fn get_catalog_stream_is_incomplete_on_a_malformed_page() {
+        let server = httpmock::MockServer::start();
+        mock_page(&server, "/catalog/movie/test.json", &["a", "b"]);
+        server.mock(|when, then| {
+            when.path("/catalog/movie/test/skip=2.json");
+            then.status(200)
+                .body("<html>bad gateway</html>");
+        });
+
+        let svc = StremioService::from_url(&server.base_url()).unwrap();
+        let (names, completeness) = collect_catalog(&svc).await;
+
+        assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+        assert!(!completeness.is_complete());
     }
 }

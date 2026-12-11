@@ -1,42 +1,35 @@
-use anyhow::{Context, Result, anyhow};
-use async_compression::tokio::bufread::GzipDecoder;
-use tracing::{info, warn};
+use anyhow::Result;
 
 //use futures::Stream;
 //use futures::StreamExt;
 //use futures_util::TryStreamExt;
-use tokio_stream::{Stream, StreamExt};
 // use tokio_stream::TryStreamExt;
 //use tokio_stream::TryStreamExt;
-use chrono::{DateTime, NaiveDate, Utc};
-use csv_async::{AsyncDeserializer, AsyncReaderBuilder};
-use reqwest::Client;
-use serde::de::DeserializeOwned;
-use std::{collections::HashMap, path::Path, pin::Pin};
+use std::collections::HashMap;
 //use std::task::{Context, Poll};
-use tempfile;
-use tokio::{
-    fs::File as TokioFile,
-    io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
-};
-use tokio_util::{
-    compat::TokioAsyncReadCompatExt,
-    io::{ReaderStream, StreamReader},
-};
-use tracing;
 //use base64::{engine::general_purpose::URL_SAFE, Engine as _};
-use crate::errors::LogErr;
-use std::str::FromStr;
 
-use moka::sync::Cache;
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::sync::{Arc, OnceLock};
 
-use crate::{api, sdks};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use crate::sdks;
+use nutype::nutype;
 use uuid::Uuid;
+
+/// An http(s) address with a host.
+#[nutype(
+    sanitize(trim),
+    validate(predicate = is_http_url),
+    derive(Clone, Debug, PartialEq, Eq, Hash, AsRef, Display, Serialize, Deserialize)
+)]
+pub struct HttpUrl(String);
+
+fn is_http_url(s: &str) -> bool {
+    url::Url::parse(s).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str()
+                .is_some()
+    })
+}
 
 static SERVER_ID: OnceLock<String> = OnceLock::new();
 static TMDB_RATE_LIMIT: OnceLock<sdks::SharedRateLimit> = OnceLock::new();
@@ -44,12 +37,18 @@ static ADDON_RATE_LIMITS: OnceLock<
     std::sync::Mutex<HashMap<Uuid, sdks::SharedRateLimit>>,
 > = OnceLock::new();
 
+/// Requests a second sent to TMDB, below the limit of about 50 a second it
+/// documents per IP address.
+pub(crate) const TMDB_REQUESTS_PER_SECOND: u32 = 40;
+
 /// TMDB clients are built in a few independent paths. They must still share
 /// one cooldown, otherwise concurrent metadata refreshes each evade a 429 by
-/// constructing their own client.
+/// constructing their own client. The same value paces them: a refresh fans
+/// out over items, seasons and languages at once, and those bursts are what
+/// drew TMDB's 429s and the retries after them.
 pub(crate) fn tmdb_rate_limit() -> sdks::SharedRateLimit {
     TMDB_RATE_LIMIT
-        .get_or_init(sdks::SharedRateLimit::new)
+        .get_or_init(|| sdks::SharedRateLimit::paced(TMDB_REQUESTS_PER_SECOND))
         .clone()
 }
 
@@ -82,141 +81,6 @@ pub fn server_id() -> String {
         .get()
         .cloned()
         .unwrap_or_else(|| "remux".to_string())
-}
-
-pub fn native_to_utc(opt_date: Option<NaiveDate>) -> Option<DateTime<Utc>> {
-    opt_date
-        .and_then(|d| d.and_hms_opt(0, 0, 0)) // Add time
-        .map(|ndt| DateTime::<Utc>::from_utc(ndt, Utc)) // Make it UTC
-}
-
-pub async fn download_to_file(url: &str) -> Result<TokioFile> {
-    let resp = reqwest::get(url)
-        .await?
-        .error_for_status()?;
-    let bytes = resp
-        .bytes()
-        .await?;
-
-    let std_file = tempfile::tempfile()?; // std::fs::File
-    let mut file = TokioFile::from_std(std_file); // convert to async
-    file.write_all(&bytes)
-        .await?;
-    file.sync_all()
-        .await?;
-    file.seek(std::io::SeekFrom::Start(0))
-        .await?;
-
-    Ok(file)
-}
-
-pub struct FileStream<T> {
-    inner: Pin<Box<dyn Stream<Item = Result<T>> + Send>>,
-}
-
-impl<T> FileStream<T>
-where
-    T: DeserializeOwned + Send + 'static,
-{
-    pub async fn from_url(url: &str) -> Result<Self> {
-        let tmpfile = download_to_file(url).await?;
-
-        // detect extension (gzip-inside)
-        let path = Path::new(url);
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let inner_ext = ext.trim_end_matches(".gz");
-
-        let reader = BufReader::new(tmpfile);
-        let decoder = GzipDecoder::new(reader);
-        //let buffered: Box<dyn tokio::io::AsyncBufRead + Send + Unpin> =
-        //    Box::new(BufReader::new(decoder));
-        let buffered = BufReader::new(decoder);
-
-        // JSON-lines
-        if matches!(inner_ext, "json" | "jsonl" | "ndjson") {
-            let line_stream =
-                tokio_stream::wrappers::LinesStream::new(buffered.lines());
-            let json_stream = line_stream
-                .then(|line_result| async move {
-                    match line_result {
-                        Ok(line) => match serde_json::from_str::<T>(&line) {
-                            Ok(obj) => Some(Ok(obj)),
-                            Err(e) => {
-                                warn!("Line read error: {e} — skipping line");
-                                None
-                            }
-                        },
-                        Err(e) => {
-                            warn!("Line read error: {e} — skipping line");
-                            None
-                        }
-                    }
-                })
-                .filter_map(|x| x);
-
-            return Ok(Self {
-                inner: Box::pin(json_stream),
-            });
-        }
-
-        // CSV/TSV fallback
-        // let delimiter = if inner_ext == "tsv" { b'\t' } else { b',' };
-        let delimiter = b'\t';
-        let csv_reader = AsyncReaderBuilder::new()
-            .delimiter(delimiter)
-            .has_headers(true)
-            .create_deserializer(buffered);
-        // .create_reader(buffered);
-
-        let csv_stream = csv_reader
-            .into_deserialize::<T>() // <-- note: deserialize, not deserializer
-            .then(|res| async move {
-                match res {
-                    Ok(row) => {
-                        // info!("sucess");
-                        Some(Ok(row))
-                    }
-                    Err(e) => {
-                        warn!("CSV parse error: {e} — skipping row");
-                        None
-                    }
-                }
-            })
-            .filter_map(|x| x);
-        // let csv_stream = AsyncReaderBuilder::new()
-        //     .delimiter(delimiter)
-        //     .has_headers(true)
-        //     .create_deserializer(reader)
-        //     .deserialize::<T>()
-        //     .then(|res| async move {
-        //         match res {
-        //             Ok(row) => Some(Ok(row)),
-        //             Err(e) => {
-        //                 warn!("CSV parse error: {e} — skipping row");
-        //                 None
-        //             }
-        //         }
-        //     })
-        //     .filter_map(|x| x);
-
-        Ok(Self {
-            inner: Box::pin(csv_stream),
-        })
-    }
-}
-
-pub fn parse_strings_to_u64s(strings: Vec<String>) -> Vec<u64> {
-    strings
-        .into_iter()
-        .filter_map(|s| {
-            s.parse::<u64>()
-                .ok()
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -457,23 +321,6 @@ impl ItemProgress {
     }
 }
 
-pub trait IntoVec<T> {
-    fn into_vec<U>(self) -> Vec<U>
-    where
-        T: Into<U>;
-}
-
-impl<T> IntoVec<T> for Vec<T> {
-    fn into_vec<U>(self) -> Vec<U>
-    where
-        T: Into<U>,
-    {
-        self.into_iter()
-            .map(|x| x.into())
-            .collect()
-    }
-}
-
 /// `CREATE_NO_WINDOW` — spawn background tools without a console window on
 /// Windows. Without it, every ffmpeg/ffprobe/yt-dlp child (transcoding, seeking,
 /// subtitle extraction, probing) pops a cmd window on the user's desktop.
@@ -514,6 +361,37 @@ impl HideConsole for std::process::Command {
 impl HideConsole for tokio::process::Command {
     fn hide_console(&mut self) -> &mut Self {
         self
+    }
+}
+
+#[cfg(test)]
+mod tmdb_pace_tests {
+    use super::*;
+
+    /// Five TMDB requests in a row take at least four slots. Other tests
+    /// share the pace, which only makes them take longer.
+    #[tokio::test]
+    async fn tmdb_requests_are_paced() {
+        let tmdb = httpmock::MockServer::start();
+        let providers = tmdb.mock(|when, then| {
+            when.path("/tv/1/watch/providers");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 1, "results": {} }));
+        });
+        let client = tmdb_client_from_config(&Default::default(), &tmdb.base_url())
+            .expect("tmdb client");
+
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            client
+                .execute(sdks::tmdb::TvWatchProvidersEndpoint { series_id: 1 })
+                .await
+                .unwrap();
+        }
+
+        providers.assert_hits(5);
+        let slot = std::time::Duration::from_secs(1) / TMDB_REQUESTS_PER_SECOND;
+        assert!(started.elapsed() >= slot * 4, "{:?}", started.elapsed());
     }
 }
 
@@ -564,5 +442,32 @@ mod progress_tests {
             "expected ~33.3%, got {}",
             read(&atomic)
         );
+    }
+}
+
+#[cfg(test)]
+mod http_url_tests {
+    use super::HttpUrl;
+
+    #[test]
+    fn takes_only_http_addresses_with_a_host() {
+        assert_eq!(
+            HttpUrl::try_new(" https://logos.example/1.png ")
+                .unwrap()
+                .into_inner(),
+            "https://logos.example/1.png"
+        );
+        assert!(HttpUrl::try_new("http://logos.example/1.png").is_ok());
+        for junk in [
+            "",
+            "[",
+            r#"[""]"#,
+            "http://",
+            "http://[",
+            "logo.png",
+            "ftp://logos.example/3.png",
+        ] {
+            assert!(HttpUrl::try_new(junk).is_err(), "{junk:?}");
+        }
     }
 }

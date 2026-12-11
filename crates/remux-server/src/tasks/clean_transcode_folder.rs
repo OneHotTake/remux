@@ -5,7 +5,7 @@ use libc;
 use std::{collections::HashSet, sync::Arc};
 use tracing::{info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::AppContext;
 
 pub struct CleanTranscodeFolderTask;
@@ -33,7 +33,7 @@ impl Task for CleanTranscodeFolderTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let active: HashSet<String> = ctx
             .sessions
             .active_session_ids()
@@ -52,11 +52,13 @@ impl Task for CleanTranscodeFolderTask {
             if !active.contains(&name) {
                 // Kill any orphaned ffmpeg process before removing the dir.
                 #[cfg(unix)]
-                if let Ok(pid_str) = std::fs::read_to_string(
+                if let Ok(pid_str) = tokio::fs::read_to_string(
                     entry
                         .path()
                         .join(".pid"),
-                ) {
+                )
+                .await
+                {
                     if let Ok(pid) = pid_str
                         .trim()
                         .parse::<libc::pid_t>()
@@ -69,7 +71,7 @@ impl Task for CleanTranscodeFolderTask {
                         }
                     }
                 }
-                if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                if let Err(e) = tokio::fs::remove_dir_all(entry.path()).await {
                     warn!(
                         "failed to remove transcode dir {}: {e:#}",
                         entry
@@ -124,6 +126,6 @@ impl Task for CleanTranscodeFolderTask {
         info!(deleted, "cleaned torrent sessions");
 
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Unchanged)
     }
 }

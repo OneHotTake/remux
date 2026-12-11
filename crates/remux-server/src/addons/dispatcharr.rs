@@ -701,7 +701,9 @@ pub(crate) fn recording_to_media(
         kind: db::MediaKind::Recording,
         description: rec
             .program_description()
-            .map(str::to_owned),
+            .and_then(|description| {
+                db::NonEmptyString::try_new(description.to_owned()).ok()
+            }),
         live_start: Some(
             rec.start_time
                 .naive_utc(),
@@ -1155,6 +1157,8 @@ mod tests {
             enabled,
             max_items,
             tags: vec![],
+            collection: false,
+            window: None,
         };
         assert_eq!(
             channel_limit_of(&[catalog(true, Some(100))], 250),
@@ -1270,7 +1274,8 @@ mod tests {
         assert_eq!(m.title, "Match of the Day");
         assert_eq!(
             m.description
-                .as_deref(),
+                .as_ref()
+                .map(|value| value.as_str()),
             Some("Highlights.")
         );
         assert_eq!(m.runtime, Some(90 * 60));
@@ -1289,7 +1294,7 @@ mod tests {
         // The FK only holds if both sides derive the channel id the same way.
         let ch = channel(json!({ "id": 42, "uuid": "u", "name": "BBC One" }));
         assert_eq!(m.parent_id, Some(channel_to_media(&ch, ADDON, "src").id));
-        let dto = crate::api::db_media_to_item(m, true);
+        let dto = crate::api::db_media_to_item(m, true, &db::Translations::none());
         let channel_id = channel_to_media(&ch, ADDON, "src").id;
         assert_eq!(dto.channel_id, Some(channel_id));
         assert_eq!(dto.timer_id, Some(format!("{}:5", ADDON.simple())));

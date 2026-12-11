@@ -4,7 +4,7 @@ use futures::StreamExt;
 use std::{collections::HashMap, sync::Arc};
 use tracing::{debug, error, info, warn};
 
-use super::{ProgressReporter, Task, TaskCategory, TaskService};
+use super::{LibraryChange, ProgressReporter, Task, TaskCategory, TaskService};
 use crate::{
     AppContext,
     addons::dispatcharr::{
@@ -260,7 +260,8 @@ fn program_rows(
                 .or_else(|| {
                     prog.sub_title
                         .clone()
-                }),
+                })
+                .and_then(|text| db::NonEmptyString::try_new(text).ok()),
             live_start: Some(
                 prog.start_time
                     .naive_utc(),
@@ -316,7 +317,7 @@ impl Task for RefreshDispatcharrLiveTvTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let runtimes = ctx
             .addons
             .catalogs_for_kinds(&ctx, &[db::MediaKind::TvChannel])
@@ -633,7 +634,7 @@ impl Task for RefreshDispatcharrLiveTvTask {
         }
 
         progress.set(100.0);
-        Ok(())
+        Ok(LibraryChange::Changed)
     }
 }
 
@@ -716,7 +717,11 @@ mod tests {
                 .as_deref(),
             Some("src")
         );
-        let dto = crate::api::db_media_to_item(rows[0].clone(), true);
+        let dto = crate::api::db_media_to_item(
+            rows[0].clone(),
+            true,
+            &db::Translations::none(),
+        );
         assert_eq!(
             dto.episode_title
                 .as_deref(),
@@ -782,7 +787,7 @@ mod tests {
                     config: serde_json::Value::Null.into(),
                 },
                 resources: vec![],
-                types: vec![],
+                types: None,
                 enabled: true,
                 priority: 0,
                 created_at: now,
@@ -790,6 +795,8 @@ mod tests {
                 system: false,
                 is_default: true,
                 http_redirect_stream: false,
+                probe_on_scan: false,
+                subtitle_extraction: false,
                 service_filter: vec![],
             },
             caps: Default::default(),
@@ -807,6 +814,8 @@ mod tests {
             enabled,
             max_items: None,
             tags: vec![],
+            collection: false,
+            window: None,
         }
     }
 

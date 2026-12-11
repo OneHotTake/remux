@@ -1,17 +1,22 @@
 pub mod codecs;
+pub mod discover_catalog;
+pub mod metadata_language;
 pub mod provider_ids;
+pub mod tmdb_lookup;
 pub use codecs::{
     AudioCodec, AudioContainer, CodecProfileType, DlnaProfileType, SubtitleCodec,
     TranscodingProtocol, VideoCodec, VideoContainer,
 };
+pub use discover_catalog::*;
+pub use metadata_language::{InvalidMetadataLanguage, MetadataLanguage};
 pub use provider_ids::{AnyProviderIds, ExternalIdProvider};
+pub use tmdb_lookup::*;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use http::{HeaderValue, Method};
 use nutype::nutype;
 use remux_macros::{dto, query};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_alias::serde_alias;
 use serde_aux::prelude::*;
 use serde_with::{serde_as, skip_serializing_none};
 use std::{collections::HashMap, str::FromStr};
@@ -35,23 +40,17 @@ use crate::{Auth, Body, Endpoint, RestClient, stremio};
 #[strum(serialize_all = "PascalCase")]
 pub enum WebhookEvent {
     #[serde(alias = "PlaybackStarted")]
-    #[strum(
-        to_string = "PlaybackStart",
-        serialize = "PlaybackStart",
-        serialize = "PlaybackStarted"
-    )]
+    #[strum(to_string = "PlaybackStart", serialize = "PlaybackStarted")]
     PlaybackStart,
     PlaybackProgress,
     #[serde(alias = "PlaybackStopped")]
-    #[strum(
-        to_string = "PlaybackStop",
-        serialize = "PlaybackStop",
-        serialize = "PlaybackStopped"
-    )]
+    #[strum(to_string = "PlaybackStop", serialize = "PlaybackStopped")]
     PlaybackStop,
     UserDataSaved,
     UserUpdated,
     UserDeleted,
+    /// A task (scheduled, startup or run by hand) finished, with or without an error.
+    TaskCompleted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -322,6 +321,9 @@ pub enum AddonOptionType {
     },
     /// Repeatable input — e.g. multiple Deezer playlist IDs on one addon.
     StringList,
+    /// TMDB discover catalog definitions, stored as JSON text like
+    /// `Textarea` and edited with a form in the dashboard.
+    DiscoverCatalogs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -388,9 +390,10 @@ pub struct AddonDto {
     pub config: serde_json::Value,
     /// User-enabled resources (subset of `supported_resources`).
     pub resources: Vec<ResourceType>,
-    /// User-enabled content types (subset of `supported_types`). Empty = all types enabled.
+    /// User-enabled content types (subset of `supported_types`). Absent = all
+    /// supported types, empty = none.
     #[serde(default)]
-    pub types: Vec<MediaKind>,
+    pub types: Option<Vec<MediaKind>>,
     pub enabled: bool,
     /// All resources the addon actually provides. For Stremio addons this is
     /// populated from the manifest; for other kinds it mirrors the static kind
@@ -416,8 +419,16 @@ pub struct AddonDto {
     #[serde(default)]
     pub http_redirect_stream: bool,
     #[serde(default)]
+    pub subtitle_extraction: bool,
+    #[serde(default)]
+    pub probe_on_scan: bool,
+    #[serde(default)]
     pub service_filter: Vec<String>,
     pub description: Option<String>,
+    /// The addon's manifest could not be fetched when it was loaded, so the
+    /// supported resources/types shown are the static fallback.
+    #[serde(default)]
+    pub manifest_unreachable: bool,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
 }
@@ -451,6 +462,8 @@ pub struct UpdateAddonRequest {
     pub priority: Option<i64>,
     pub is_default: Option<bool>,
     pub http_redirect_stream: Option<bool>,
+    pub subtitle_extraction: Option<bool>,
+    pub probe_on_scan: Option<bool>,
     pub service_filter: Option<Vec<String>>,
 }
 
@@ -472,6 +485,12 @@ pub struct AddonCatalogDto {
     pub tags: Vec<String>,
     /// Deterministic UUID of the catalog collection item for this catalog.
     pub collection_id: Option<Uuid>,
+    /// Whether a manual collection mirroring this catalog (items and order)
+    /// is kept in sync on every library refresh.
+    #[serde(default)]
+    pub collection: bool,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<YearlyWindow>,
 }
 
 /// Per-catalog settings update — one entry in `POST /addons/{id}/catalogs`.
@@ -485,6 +504,11 @@ pub struct UpdateAddonCatalogRequest {
     pub max_items: Option<i64>,
     /// Tags to assign to all media in this catalog.
     pub tags: Option<Vec<String>>,
+    /// Keep a manual collection in sync with this catalog. `None` keeps the
+    /// current setting.
+    pub collection: Option<bool>,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<YearlyWindow>,
 }
 
 fn deserialize_optional<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -517,17 +541,44 @@ where
 pub enum DefaultWebClient {
     #[default]
     Jellyfin,
+    Remux,
 }
 
 impl DefaultWebClient {
+    pub const ALL: [Self; 2] = [Self::Remux, Self::Jellyfin];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Jellyfin => "jellyfin",
+            Self::Remux => "remux",
         }
     }
 
-    pub fn from_str_lossy(_value: &str) -> Self {
-        Self::Jellyfin
+    /// Where the server mounts this client.
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "/web/",
+            Self::Remux => "/remux/",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "Jellyfin Web",
+            Self::Remux => "Remux Web",
+        }
+    }
+
+    /// Unknown values (an older or hand-edited config) fall back to Jellyfin.
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "remux" => Self::Remux,
+            _ => Self::Jellyfin,
+        }
     }
 }
 
@@ -659,6 +710,13 @@ pub enum SortMediaSourcesMode {
     Compatibility,
     /// Best quality always wins, regardless of whether it needs a transcode.
     Quality,
+    /// Only what decides whether a version plays well is compared: whether it
+    /// suits the device's resolution, whether it is ready to play (a confirmed
+    /// cache hit, or a direct stream with no service behind it), a plausible
+    /// bitrate, and playback cost as in `Best`. Ties keep the addons' order
+    /// (addon priority, then each addon's own order), so an addon that
+    /// already ranks its streams decides between the ones that play alike.
+    AddonOrder,
 }
 
 #[dto]
@@ -685,6 +743,12 @@ pub struct ServerConfiguration {
     pub cache_path: Option<String>,
     #[default(Some(3))]
     pub log_file_retention_days: Option<i32>,
+    /// Directory the Backup Database task writes to; unset means `<data dir>/backups`.
+    #[default(None)]
+    pub database_backup_path: Option<String>,
+    /// How many database backups the Backup Database task keeps (at least 1).
+    #[default(Some(3))]
+    pub database_backup_keep: Option<i32>,
     #[default(Some(false))]
     pub is_startup_wizard_completed: Option<bool>,
     #[default(Some(DefaultWebClient::Jellyfin))]
@@ -706,6 +770,16 @@ pub struct ServerConfiguration {
     /// before treating it as failed and moving on (default: 5).
     #[default(Some(5_i64))]
     pub addon_fetch_timeout_secs: Option<i64>,
+    /// How long (seconds) an addon's stream list for an item is reused
+    /// before the addon is asked again (default: 60). Read it through
+    /// [`ServerConfiguration::stream_ttl_secs`], which keeps it in bounds.
+    #[default(Some(Self::DEFAULT_STREAM_TTL_SECS))]
+    pub stream_ttl_secs: Option<i64>,
+    /// How many cast members a series keeps, the ones in the most episodes
+    /// (default: 50, 0 keeps everyone). Read it through
+    /// [`ServerConfiguration::series_cast_limit`].
+    #[default(Some(Self::DEFAULT_SERIES_CAST_LIMIT))]
+    pub series_cast_limit: Option<i64>,
     #[default(Some(true))]
     pub p2p_enabled: Option<bool>,
     #[default(Some(0_i64))]
@@ -737,9 +811,21 @@ pub struct ServerConfiguration {
     /// Maximum number of alternative streams to try before giving up (default: 3).
     #[default(Some(3_i64))]
     pub max_probe_fallback_streams: Option<i64>,
+    /// Group streams at all (default true). Off ignores every stream group
+    /// without touching their own enabled flags.
+    #[default(Some(true))]
+    pub stream_groups_enabled: Option<bool>,
     /// Show streams that don't match any group individually (default true).
     #[default(Some(true))]
     pub stream_groups_show_ungrouped: Option<bool>,
+    /// Keep the streams a group stands in for listed below the groups too, so
+    /// the groups act as shortcuts above the full list (default false).
+    #[default(Some(false))]
+    pub stream_groups_list_grouped: Option<bool>,
+    /// Rank the stream groups themselves with the media source sort mode, by
+    /// the best stream in each. Off keeps the order set on the groups page.
+    #[default(Some(false))]
+    pub stream_groups_auto_sort: Option<bool>,
     /// Enable submitting probe data to remuxdb (default true).
     #[default(Some(true))]
     pub remuxdb_enabled: Option<bool>,
@@ -760,13 +846,19 @@ pub struct ServerConfiguration {
     /// Disabled by default to retain Jellyfin's standard resume-only behaviour.
     #[default(Some(false))]
     pub enable_next_up_in_continue_watching: Option<bool>,
+    /// Ignore each user's saved `OrderedViews` and serve the admin's default
+    /// library order (dashboard drag-reorder) from `/userviews` and the user's
+    /// configuration. Saved user orders are kept and apply again once this is off.
+    #[default(Some(false))]
+    pub force_default_view_order: Option<bool>,
     /// How to order MediaSources for the requesting device when a DeviceProfile
     /// is available: `Disabled` (leave probe/addon order alone), `Best`
     /// (default — Direct Play and Direct Stream count equally, so quality
     /// picks the winner between them; a real transcode still ranks below
     /// both), `Compatibility` (never prefer any transcode-needing version,
-    /// and never prefer a remux over a true direct play), or `Quality` (best
-    /// quality always wins, regardless of transcode cost).
+    /// and never prefer a remux over a true direct play), `Quality` (best
+    /// quality always wins, regardless of transcode cost), or `AddonOrder`
+    /// (device fit, readiness and cost only; otherwise the addons' order).
     #[default(Some(SortMediaSourcesMode::Best))]
     pub sort_media_sources: Option<SortMediaSourcesMode>,
     /// Append the playback decision ("Direct Play" / "Direct Stream" /
@@ -907,8 +999,9 @@ pub struct EncodingOptions {
     /// policy flag.
     #[default(Some(true))]
     pub enable_audio_transcoding: Option<bool>,
-    /// Allow container remuxing (video=copy, audio=copy). When false, only
-    /// direct play is served. Stacks AND with the per-user EnablePlaybackRemuxing
+    /// Allow container remuxing (video=copy, audio=copy). When false, a pure
+    /// remux request falls back to direct play; permitted audio/video re-encoding
+    /// remains available. Stacks AND with the per-user EnablePlaybackRemuxing
     /// policy flag.
     #[default(Some(true))]
     pub enable_remuxing: Option<bool>,
@@ -917,9 +1010,12 @@ pub struct EncodingOptions {
     /// Defaults to false.
     #[default(Some(false))]
     pub normalize_audio_loudness: Option<bool>,
-    /// Controls how embedded subtitle streams unsupported by the client are handled.
-    /// Burn: encode into video (default). Extract: serve via Stream.js/VTT endpoint.
-    /// Strip: remove from media source so the client never sees them.
+    /// Fallback for an unsupported embedded subtitle when extraction isn't
+    /// attempted — extraction only ever happens for local sources, so this
+    /// always applies to remote ones, and to local ones when extraction
+    /// itself failed.
+    /// Burn: encode into video (default). Strip: remove from media source so
+    /// the client never sees them.
     #[default(Some(EmbeddedSubtitleHandling::Burn))]
     pub subtitle_mode: Option<EmbeddedSubtitleHandling>,
 }
@@ -942,13 +1038,19 @@ pub struct EncodingOptions {
 #[strum(serialize_all = "PascalCase")]
 pub enum EmbeddedSubtitleHandling {
     /// Burn unsupported embedded subtitles into the video during transcoding.
+    /// This is the fallback when extraction isn't attempted — extraction
+    /// itself is no longer a chosen mode, it's attempted automatically for
+    /// local files and never for remote ones.
     #[default]
     Burn,
-    /// Extract and deliver unsupported embedded subtitles via the subtitle stream
-    /// endpoint (Stream.js / Stream.vtt). May be slow for remote sources.
-    Extract,
-    /// Remove unsupported embedded subtitle streams from the media source entirely.
-    /// No transcoding is triggered for subtitles; they simply won't be available.
+    /// Remove unsupported embedded subtitle streams from the media source
+    /// entirely when extraction isn't attempted. No transcoding is triggered
+    /// for subtitles; they simply won't be available.
+    ///
+    /// Accepts the removed `Extract` value as a legacy alias for existing
+    /// installs — closest original intent, since both mean "don't burn in".
+    #[serde(alias = "Extract")]
+    #[strum(to_string = "Strip", serialize = "Extract")]
     Strip,
 }
 
@@ -1048,7 +1150,50 @@ pub struct JellyfinItem {
 }
 
 impl ServerConfiguration {
+    /// Default for `series_cast_limit`.
+    pub const DEFAULT_SERIES_CAST_LIMIT: i64 = 50;
+
+    /// How many cast members a series keeps, from `series_cast_limit`
+    /// (default 50). `None` means no limit: 0 is configured for that, and a
+    /// negative value is read the same way.
+    pub fn series_cast_limit(&self) -> Option<usize> {
+        let n = self
+            .series_cast_limit
+            .unwrap_or(Self::DEFAULT_SERIES_CAST_LIMIT);
+        usize::try_from(n)
+            .ok()
+            .filter(|n| *n > 0)
+    }
+
     const DEFAULT_TMDB_KEY: &'static str = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIwZDczZTBjYjkxZjM5ZTY3MGIwZWZhNjkxM2FmYmQ1OCIsIm5iZiI6MTUzMjkzOTA3My41MzcsInN1YiI6IjViNWVjYjQxMGUwYTI2MmU5MDA0NjNjMCIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.vfOGe8_35CxhjjZXdnR2iAwdOMIY0VFYMBQrLWuRqn8";
+
+    /// Cap on a single addon call, from `addon_fetch_timeout_secs` (default 5 s, at least 1 s).
+    pub fn addon_fetch_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.addon_fetch_timeout_secs
+                .unwrap_or(5)
+                .max(1) as u64,
+        )
+    }
+
+    /// Default for `stream_ttl_secs`.
+    pub const DEFAULT_STREAM_TTL_SECS: i64 = 60;
+    /// The values `stream_ttl_secs` may take. Below 10 s an item's detail
+    /// view and the playback request that follows it would each ask the
+    /// addons; stored stream rows are dropped after a day anyway.
+    pub const STREAM_TTL_SECS_RANGE: std::ops::RangeInclusive<i64> = 10..=3600;
+
+    /// How long an addon's stream list for an item is reused, from
+    /// `stream_ttl_secs` (default 60 s), clamped to
+    /// [`Self::STREAM_TTL_SECS_RANGE`].
+    pub fn stream_ttl_secs(&self) -> i64 {
+        self.stream_ttl_secs
+            .unwrap_or(Self::DEFAULT_STREAM_TTL_SECS)
+            .clamp(
+                *Self::STREAM_TTL_SECS_RANGE.start(),
+                *Self::STREAM_TTL_SECS_RANGE.end(),
+            )
+    }
 
     pub fn get_tmdb_key(&self) -> &str {
         self.tmdb_api_key
@@ -1218,6 +1363,9 @@ pub struct PublicSystemInfo {
     pub remux_version: String,
     pub operating_system: String,
     pub remux_started_at: Option<String>,
+    /// Mirrors `ForceDefaultViewOrder`: when true, users cannot reorder their
+    /// home screen libraries, so clients can disable their reorder controls.
+    pub remux_force_default_view_order: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1233,6 +1381,8 @@ pub struct SystemInfo {
     pub product_name: String,
     pub version: String,
     pub remux_version: String,
+    /// See `PublicSystemInfo::remux_force_default_view_order`.
+    pub remux_force_default_view_order: bool,
     #[default(false)]
     pub has_pending_restart: bool,
     #[default(false)]
@@ -1446,6 +1596,31 @@ pub struct DeviceInfoRemux {
     pub remote_end_point: Option<String>,
     pub user_id: Option<Uuid>,
     pub is_current_session: Option<bool>,
+    pub four_k: Option<FourKSupport>,
+}
+
+/// Whether a device is treated as able to show 4K when versions are ranked.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    strum_macros::Display,
+    strum_macros::EnumString,
+)]
+#[serde(rename_all = "PascalCase")]
+#[strum(serialize_all = "PascalCase")]
+pub enum FourKSupport {
+    /// Not known yet. Becomes Supported once the device has played 4K for
+    /// ten minutes.
+    #[default]
+    Auto,
+    Supported,
+    Unsupported,
 }
 
 // Jellyfin-compatible activity log entry shape.
@@ -1457,6 +1632,7 @@ pub struct ActivityLogEntry {
     pub overview: Option<String>,
     pub short_overview: Option<String>,
     pub type_: Option<String>,
+    pub item_id: Option<String>,
     pub date: Option<DateTime<Utc>>,
     pub user_id: Option<String>,
     pub severity: Option<String>,
@@ -1489,6 +1665,16 @@ pub struct LibraryOptions {
     pub enable_internet_providers: Option<bool>,
     pub enable_automatic_series_grouping: Option<bool>,
     pub save_local_metadata: Option<bool>,
+    /// The library's folders. Jellyfin always sends this, as an empty list
+    /// when there are none, and clients such as Tunarr require it. Remux
+    /// libraries have no folders on disk, so it stays empty.
+    pub path_infos: Vec<MediaPathInfo>,
+}
+
+/// One folder of a library (`LibraryOptions.PathInfos`).
+#[dto]
+pub struct MediaPathInfo {
+    pub path: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1499,18 +1685,10 @@ pub struct SpecialViewOptionDto {
 }
 
 // ordering of macros is very important. keep as is
-#[serde_alias(
-    CamelCase,
-    PascalCase,
-    LowerCase,
-    UpperCase,
-    SnakeCase,
-    ScreamingSnakeCase,
-    KebabCase,
-    ScreamingKebabCase
-)]
+#[query]
 #[serde_as]
 #[derive(default2::Default, Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all(serialize = "PascalCase"))]
 #[skip_serializing_none]
 pub struct GetItemsQuery {
     pub user_id: Option<Uuid>,
@@ -1526,8 +1704,13 @@ pub struct GetItemsQuery {
     #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
     pub has_trailer: Option<bool>,
     pub adjacent_to: Option<String>,
+    pub season: Option<i64>,
+    pub parent_index_number: Option<i64>,
     pub index_number: Option<i64>,
     pub start_index: Option<u32>,
+    /// Defaults to [`DEFAULT_ITEMS_LIMIT`] when a request omits it, so a bare
+    /// `/items` cannot load the whole library.
+    #[serde(default = "default_items_limit")]
     pub limit: Option<u32>,
     pub search_term: Option<String>,
     /// Emby `AnyProviderIdEquals` — `Tmdb.123,Imdb.tt456,Tvdb.789`.
@@ -1647,6 +1830,14 @@ pub struct GetItemsQuery {
         default
     )]
     pub tags: Option<Vec<String>>,
+    /// Jellyfin `SeriesStatus`: `Continuing`, `Ended` or `Unreleased`.
+    #[serde(
+        deserialize_with = "deserialize_separated_str",
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub series_status: Option<Vec<Status>>,
     #[serde(
         deserialize_with = "deserialize_separated_str",
         serialize_with = "serialize_comma_opt",
@@ -1727,6 +1918,68 @@ pub struct GetItemsQuery {
     /// Regular Jellyfin clients never send this; it is used by the admin dashboard.
     #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
     pub include_childless: Option<bool>,
+    /// Remux extension: only items on (`true`) or off (`false`) the user's
+    /// watchlist. `Filters=IsWatchlist` is the same as `true`.
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub is_watchlist: Option<bool>,
+    /// Remux extension: only items the user ignores (`true`) or does not
+    /// ignore (`false`). `Filters=IsIgnored` is the same as `true`.
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub is_ignored: Option<bool>,
+}
+
+impl GetItemsQuery {
+    /// The watchlist constraint, from `IsWatchlist=` or `Filters=IsWatchlist`.
+    pub fn watchlist(&self) -> Option<bool> {
+        self.is_watchlist
+            .or_else(|| {
+                self.filters
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .contains(&ItemFilter::IsWatchlist)
+                    .then_some(true)
+            })
+    }
+
+    /// The ignore constraint, from `IsIgnored=` or `Filters=IsIgnored`.
+    pub fn ignored(&self) -> Option<bool> {
+        self.is_ignored
+            .or_else(|| {
+                self.filters
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .contains(&ItemFilter::IsIgnored)
+                    .then_some(true)
+            })
+    }
+
+    /// The favorite constraint, from `IsFavorite=` or `Filters=IsFavorite`.
+    pub fn favorite(&self) -> Option<bool> {
+        self.is_favorite
+            .or_else(|| {
+                self.filters
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .contains(&ItemFilter::IsFavorite)
+                    .then_some(true)
+            })
+    }
+
+    /// The like constraint, from `Filters=Likes` (liked) or `Filters=Dislikes`
+    /// (everything not liked, unrated items included, as in Jellyfin).
+    pub fn liked(&self) -> Option<bool> {
+        let filters = self
+            .filters
+            .as_deref()
+            .unwrap_or(&[]);
+        if filters.contains(&ItemFilter::Likes) {
+            Some(true)
+        } else if filters.contains(&ItemFilter::Dislikes) {
+            Some(false)
+        } else {
+            None
+        }
+    }
 }
 
 impl GetItemsQuery {
@@ -1788,15 +2041,36 @@ impl GetItemsQuery {
     }
 }
 
-fn bool_true() -> bool {
-    true
-}
-
 pub fn deserialize_query_bool_from_anything<'de, D>(d: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
     deserialize_bool_from_anything(d)
+}
+
+/// An optional id that a client may send as an empty string when it has none:
+/// Jellyfin for Android sends `"MediaSourceId": ""` on every Play. Jellyfin
+/// reads an empty id as unset, so an empty or blank value is `None` here too;
+/// any other value must be a UUID. `#[query]` adds it to every `Option<Uuid>`.
+pub fn deserialize_option_uuid_empty_as_none<'de, D>(
+    d: D,
+) -> Result<Option<Uuid>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<String>::deserialize(d)? {
+        Some(s)
+            if !s
+                .trim()
+                .is_empty() =>
+        {
+            s.trim()
+                .parse::<Uuid>()
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+        _ => Ok(None),
+    }
 }
 
 pub fn deserialize_option_bool_from_anything<'de, D>(
@@ -2007,7 +2281,7 @@ where
 }
 
 #[query]
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Serialize)]
 pub struct VideoStreamQuery {
     pub container: Option<String>,
     #[serde(alias = "static", alias = "Static")]
@@ -2028,6 +2302,8 @@ pub struct VideoStreamQuery {
     /// from the client's DeviceProfile at PlaybackInfo time.
     pub video_codec_tag: Option<String>,
     pub video_bit_rate: Option<i64>,
+    /// Remux puts this on the transcode URLs it hands out (`decision.rs`).
+    pub max_streaming_bitrate: Option<i64>,
     pub audio_bit_rate: Option<i64>,
     pub audio_channels: Option<i64>,
     pub max_audio_channels: Option<i64>,
@@ -2059,14 +2335,15 @@ pub struct VideoStreamQuery {
     pub audio_stream_index: Option<i64>,
     pub video_stream_index: Option<i64>,
     pub context: Option<String>,
-    #[serde(skip_deserializing)]
+    #[serde(skip_deserializing, skip_serializing)]
     pub stream_options: Option<std::collections::HashMap<String, Option<String>>>,
     pub enable_audio_vbr_encoding: Option<bool>,
     pub always_burn_in_subtitle_when_transcoding: Option<bool>,
     pub live_stream_id: Option<String>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[skip_serializing_none]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TranscodingProfile {
     #[serde(deserialize_with = "deser_opt_video_container")]
@@ -2082,11 +2359,16 @@ pub struct TranscodingProfile {
         serialize_with = "ser_csv"
     )]
     pub audio_codec: Option<Vec<AudioCodec>>,
+    /// Channel cap for audio the server re-encodes for this profile. Clients
+    /// send it as a string (`"6"`).
+    #[serde(deserialize_with = "deserialize_option_number_from_string")]
+    pub max_audio_channels: Option<i64>,
     #[serde(rename = "Type")]
     pub type_: Option<DlnaProfileType>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[skip_serializing_none]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DeviceProfile {
     pub name: Option<String>,
@@ -2101,7 +2383,8 @@ pub struct DeviceProfile {
     pub subtitle_profiles: Vec<SubtitleProfile>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[skip_serializing_none]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DirectPlayProfile {
     #[serde(
@@ -2123,7 +2406,8 @@ pub struct DirectPlayProfile {
     pub type_: Option<DlnaProfileType>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[skip_serializing_none]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ContainerProfile {
     #[serde(rename = "Type")]
@@ -2132,7 +2416,8 @@ pub struct ContainerProfile {
     pub conditions: Vec<ProfileCondition>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[skip_serializing_none]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct CodecProfile {
     #[serde(rename = "Type")]
@@ -2144,7 +2429,8 @@ pub struct CodecProfile {
     pub apply_conditions: Vec<ProfileCondition>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[skip_serializing_none]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct SubtitleProfile {
     pub format: Option<String>,
@@ -2248,7 +2534,8 @@ impl<'de> Deserialize<'de> for ProfileConditionProperty {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[skip_serializing_none]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ProfileCondition {
     pub condition: Option<ProfileConditionType>,
@@ -2265,7 +2552,6 @@ pub struct ProfileCondition {
 #[query]
 #[derive(Default, Debug, Deserialize, Clone)]
 #[serde(default)]
-#[serde_as]
 pub struct PlaybackInfoQuery {
     pub user_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
@@ -2278,7 +2564,6 @@ pub struct PlaybackInfoQuery {
     pub subtitle_stream_index: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_option_number_from_string")]
     pub max_audio_channels: Option<i64>,
-    #[serde_as(deserialize_as = "serde_with::DefaultOnError")]
     pub media_source_id: Option<Uuid>,
     pub live_stream_id: Option<String>,
     pub auto_open_live_stream: Option<bool>,
@@ -2292,7 +2577,7 @@ pub struct PlaybackInfoQuery {
 }
 
 #[query]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct ImageQuery {
     pub tag: Option<String>,
     /// Scale down to fit within box width, no upscale, maintain AR.
@@ -2603,7 +2888,11 @@ pub struct MediaSourceInfo {
     pub is_remote: bool,
     //pub iso_type: Option<IsoType>,
     pub live_stream_id: Option<String>,
-    //pub media_attachments: Option<Vec<MediaAttachment>>,
+    /// Files attached to the container (MKV fonts for ASS/SSA subtitles).
+    /// jellyfin-web loads the font ones into its libass renderer. `None` in a
+    /// stored probe means they were never read (a RemuxDB record, or a probe
+    /// from before they were recorded); `Some([])` means the file has none.
+    pub media_attachments: Option<Vec<MediaAttachment>>,
     #[default(vec![])]
     pub media_streams: Vec<MediaStream>,
     pub name: Option<String>,
@@ -2648,6 +2937,48 @@ pub struct MediaSourceInfo {
     pub transcoding_reasons: TranscodeReasons,
 }
 
+/// What the user last chose for subtitles: none at all, or a language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RememberedSubtitle {
+    Off,
+    Language(String),
+}
+
+impl RememberedSubtitle {
+    const OFF: &'static str = "off";
+
+    /// The stored form: `off`, or a two-letter language code.
+    pub fn parse(stored: &str) -> Option<Self> {
+        let stored = stored.trim();
+        if stored.eq_ignore_ascii_case(Self::OFF) {
+            Some(Self::Off)
+        } else {
+            lang_to_two_letter(stored).map(Self::Language)
+        }
+    }
+
+    pub fn as_stored(&self) -> &str {
+        match self {
+            Self::Off => Self::OFF,
+            Self::Language(lang) => lang,
+        }
+    }
+}
+
+/// The languages a user last chose, as two-letter codes. Looked up per play
+/// rather than per file, so the choice follows the user across releases and
+/// titles.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RememberedLanguages {
+    pub audio: Option<String>,
+    pub subtitle: Option<RememberedSubtitle>,
+    /// The media source the remembered track *indexes* were saved on. An
+    /// index only means something in that file: another release of the same
+    /// title can carry a different language at the same position. `None`
+    /// puts no limit on the indexes.
+    pub indexes_source: Option<Uuid>,
+}
+
 /// Normalize a language tag (two-letter code, three-letter ISO 639-3 code, or
 /// full name) to its two-letter ISO 639-1 form. Returns `None` when the tag
 /// cannot be mapped or is empty.
@@ -2685,6 +3016,24 @@ pub fn lang_to_two_letter(lang: &str) -> Option<String> {
 /// Jellyfin clients serialize unset preferences as `""` (empty string), which
 /// must be treated the same as `null`: the preference is unset, so the server's
 /// global metadata-language fallback may fire.
+/// The subtitle languages a user prefers, as two-letter codes: their own
+/// preference, else the server's metadata language. Empty means any language.
+fn preferred_subtitle_languages(
+    user: &UserConfiguration,
+    server_metadata_language: Option<&str>,
+) -> Vec<String> {
+    let preference = if lang_pref_set(&user.subtitle_language_preference) {
+        user.subtitle_language_preference
+            .as_deref()
+    } else {
+        server_metadata_language
+    };
+    preference
+        .and_then(lang_to_two_letter)
+        .into_iter()
+        .collect()
+}
+
 pub fn lang_pref_set(pref: &Option<String>) -> bool {
     pref.as_deref()
         .is_some_and(|s| {
@@ -2699,10 +3048,7 @@ impl MediaSourceInfo {
     pub fn default_audio_stream(&self) -> Option<&MediaStream> {
         self.media_streams
             .iter()
-            .find(|s| {
-                matches!(s.type_, Some(MediaStreamType::Audio))
-                    && s.is_default == Some(true)
-            })
+            .find(|s| matches!(s.type_, MediaStreamType::Audio) && s.is_default)
     }
 
     /// The container's default subtitle stream: the first stream flagged
@@ -2710,16 +3056,13 @@ impl MediaSourceInfo {
     pub fn default_subtitle_stream(&self) -> Option<&MediaStream> {
         self.media_streams
             .iter()
-            .find(|s| {
-                matches!(s.type_, Some(MediaStreamType::Subtitle))
-                    && s.is_default == Some(true)
-            })
+            .find(|s| matches!(s.type_, MediaStreamType::Subtitle) && s.is_default)
     }
 
     fn stream_exists(&self, index: i64, kind: MediaStreamType) -> bool {
         self.media_streams
             .iter()
-            .any(|s| s.index == index && matches!(s.type_, Some(t) if t == kind))
+            .any(|s| s.index == index && s.type_ == kind)
     }
 
     /// Among subtitle streams matching `target`'s two-letter language, prefer
@@ -2727,24 +3070,47 @@ impl MediaSourceInfo {
     /// (PGS/VobSub/DVDSub) — text works almost everywhere with no burn-in or
     /// OCR needed, so a release with both an image and a text track in the
     /// same language should default to the text one.
+    fn audio_stream_for_language(&self, target: &str) -> Option<&MediaStream> {
+        self.media_streams
+            .iter()
+            .find(|s| {
+                matches!(s.type_, MediaStreamType::Audio)
+                    && s.language
+                        .as_deref()
+                        .and_then(lang_to_two_letter)
+                        .as_deref()
+                        == Some(target)
+            })
+    }
+
     fn best_subtitle_for_language(&self, target: &str) -> Option<&MediaStream> {
         let matches_lang = |s: &&MediaStream| {
-            matches!(s.type_, Some(MediaStreamType::Subtitle))
+            matches!(s.type_, MediaStreamType::Subtitle)
+                && !s.skip_default_selection
                 && s.language
                     .as_deref()
                     .and_then(lang_to_two_letter)
                     .as_deref()
                     == Some(target)
         };
+        // The file's own tracks before addon subtitles (as in
+        // `subtitle_for_mode`, so a second pass with addon subtitles appended
+        // keeps the choice the playback plan was built on), then full
+        // subtitles before a forced-only track, text before image, then the
+        // file's own order.
         self.media_streams
             .iter()
             .filter(matches_lang)
-            .find(|s| s.is_text_subtitle_stream())
-            .or_else(|| {
-                self.media_streams
-                    .iter()
-                    .find(matches_lang)
+            .enumerate()
+            .min_by_key(|(position, s)| {
+                (
+                    s.from_addon,
+                    s.is_forced,
+                    !s.is_text_subtitle_stream(),
+                    *position,
+                )
             })
+            .map(|(_, s)| s)
     }
 
     /// Resolve `default_audio_stream_index` and `default_subtitle_stream_index`
@@ -2755,13 +3121,15 @@ impl MediaSourceInfo {
     ///
     /// Audio precedence when `play_default_audio_track` is true:
     ///   client-requested → remembered → original-language (from TMDB metadata) →
-    ///   container embedded default.
+    ///   container embedded default → first audio track.
     /// Audio precedence when `play_default_audio_track` is false:
     ///   client-requested → remembered → audio_language_preference →
-    ///   container embedded default.
+    ///   container embedded default → first audio track.
     /// Subtitle precedence (independent of `play_default_audio_track`):
-    ///   client-requested → remembered → subtitle_language_preference →
-    ///   server metadata-language fallback → container embedded default → subtitle mode.
+    ///   client-requested → remembered (not in mode "None") → the user's
+    ///   subtitle mode over their preferred languages (their preference, else
+    ///   the server metadata language), as Jellyfin's
+    ///   `GetDefaultSubtitleStreamIndex`.
     /// Per-stream `is_default` flags are container metadata and are never modified.
     pub fn resolve_default_streams(
         &mut self,
@@ -2773,6 +3141,43 @@ impl MediaSourceInfo {
         remembered_audio: Option<i64>,
         remembered_subtitle: Option<i64>,
     ) {
+        self.resolve_default_streams_remembering(
+            user,
+            server_metadata_language,
+            original_language,
+            requested_audio,
+            requested_subtitle,
+            remembered_audio,
+            remembered_subtitle,
+            &RememberedLanguages::default(),
+        );
+    }
+
+    /// [`Self::resolve_default_streams`] that also knows the languages the user
+    /// last chose. A remembered language beats a remembered index (an index
+    /// only means something in the file it was saved for) and is looked for in
+    /// this source's own tracks; one this source lacks is skipped. Remembered
+    /// indexes saved on another source (see
+    /// [`RememberedLanguages::indexes_source`]) are ignored.
+    pub fn resolve_default_streams_remembering(
+        &mut self,
+        user: &UserConfiguration,
+        server_metadata_language: Option<&str>,
+        original_language: Option<&str>,
+        requested_audio: Option<i64>,
+        requested_subtitle: Option<i64>,
+        remembered_audio: Option<i64>,
+        remembered_subtitle: Option<i64>,
+        languages: &RememberedLanguages,
+    ) {
+        // An index saved on another release of this title would pick whatever
+        // that position holds here, often another language.
+        let indexes_apply = languages
+            .indexes_source
+            .is_none_or(|source| source == self.id);
+        let remembered_audio = remembered_audio.filter(|_| indexes_apply);
+        let remembered_subtitle = remembered_subtitle.filter(|_| indexes_apply);
+
         // -1 is Jellyfin's sentinel for "not set"; treat it the same as None.
         let client_wants_audio = requested_audio
             .map(|x| x >= 0)
@@ -2786,6 +3191,8 @@ impl MediaSourceInfo {
         // fallback override it, matching Jellyfin's behaviour.
         let mut audio_decided = false;
         let mut subtitle_decided = false;
+        // The user last watched without subtitles: no subtitle mode turns them
+        // back on.
 
         // --- client explicit selection wins ---
         if client_wants_audio {
@@ -2805,8 +3212,48 @@ impl MediaSourceInfo {
             }
         }
 
-        // --- remembered selections ---
+        // --- remembered languages ---
         if !client_wants_audio && user.remember_audio_selections {
+            if let Some(stream) = languages
+                .audio
+                .as_deref()
+                .and_then(|lang| self.audio_stream_for_language(lang))
+            {
+                self.default_audio_stream_index = Some(stream.index);
+                audio_decided = true;
+            }
+        }
+        // Subtitle mode "None" turns remembered subtitles off too, as in
+        // Jellyfin's `SetDefaultSubtitleStreamIndex`.
+        let remember_subtitles = user.remember_subtitle_selections
+            && user.subtitle_mode != SubtitleMode::None;
+        if !client_wants_subtitle && remember_subtitles {
+            match &languages.subtitle {
+                Some(RememberedSubtitle::Off) => {
+                    self.default_subtitle_stream_index = None;
+                    subtitle_decided = true;
+                }
+                Some(RememberedSubtitle::Language(lang)) => {
+                    if let Some(stream) = self.best_subtitle_for_language(lang) {
+                        self.default_subtitle_stream_index = Some(stream.index);
+                        subtitle_decided = true;
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // --- remembered selections ---
+        // A remembered language that this release lacks must not fall back to
+        // an index: the index belongs to another release and would pick an
+        // unrelated language. It only serves rows saved before languages were.
+        if !client_wants_audio
+            && !audio_decided
+            && languages
+                .audio
+                .is_none()
+            && user.remember_audio_selections
+        {
             if let Some(idx) = remembered_audio {
                 if self.stream_exists(idx, MediaStreamType::Audio) {
                     self.default_audio_stream_index = Some(idx);
@@ -2814,9 +3261,25 @@ impl MediaSourceInfo {
                 }
             }
         }
-        if !client_wants_subtitle && user.remember_subtitle_selections {
+        if !client_wants_subtitle
+            && !subtitle_decided
+            && languages
+                .subtitle
+                .is_none()
+            && remember_subtitles
+        {
             if let Some(idx) = remembered_subtitle {
-                if self.stream_exists(idx, MediaStreamType::Subtitle) {
+                // A saved index may now name a subtitle for another episode
+                // (addon results change); only an explicit request picks one.
+                let selectable = self
+                    .media_streams
+                    .iter()
+                    .any(|s| {
+                        s.index == idx
+                            && matches!(s.type_, MediaStreamType::Subtitle)
+                            && !s.skip_default_selection
+                    });
+                if selectable {
                     self.default_subtitle_stream_index = Some(idx);
                     subtitle_decided = true;
                 }
@@ -2836,7 +3299,7 @@ impl MediaSourceInfo {
                             .media_streams
                             .iter()
                             .find(|s| {
-                                matches!(s.type_, Some(MediaStreamType::Audio))
+                                matches!(s.type_, MediaStreamType::Audio)
                                     && s.language
                                         .as_deref()
                                         .and_then(lang_to_two_letter)
@@ -2845,7 +3308,6 @@ impl MediaSourceInfo {
                             })
                         {
                             self.default_audio_stream_index = Some(stream.index);
-                            audio_decided = true;
                         }
                     }
                 }
@@ -2857,7 +3319,7 @@ impl MediaSourceInfo {
                             .media_streams
                             .iter()
                             .find(|s| {
-                                matches!(s.type_, Some(MediaStreamType::Audio))
+                                matches!(s.type_, MediaStreamType::Audio)
                                     && s.language
                                         .as_deref()
                                         .and_then(lang_to_two_letter)
@@ -2866,159 +3328,167 @@ impl MediaSourceInfo {
                             })
                         {
                             self.default_audio_stream_index = Some(stream.index);
-                            audio_decided = true;
                         }
                     }
                 }
             }
         }
 
-        // --- subtitle_language_preference ---
-        // Overrides the container default when it matches; the server fallback
-        // below only fires when the user has no preference at all.
-        if !subtitle_decided && lang_pref_set(&user.subtitle_language_preference) {
-            if let Some(ref pref) = user.subtitle_language_preference {
-                let pref_two = lang_to_two_letter(pref);
-                if let Some(ref target) = pref_two {
-                    if let Some(stream) = self.best_subtitle_for_language(target) {
-                        self.default_subtitle_stream_index = Some(stream.index);
-                        subtitle_decided = true;
-                    }
-                }
-            }
-        }
-
-        // --- server preferred_metadata_language fallback ---
-        // Only fires when the user has no SubtitleLanguagePreference configured
-        // at all (empty string counts as unset).
-        if !subtitle_decided && !lang_pref_set(&user.subtitle_language_preference) {
-            if let Some(pref) = server_metadata_language {
-                let pref_two = lang_to_two_letter(pref);
-                if let Some(ref target) = pref_two {
-                    if let Some(stream) = self.best_subtitle_for_language(target) {
-                        self.default_subtitle_stream_index = Some(stream.index);
-                        subtitle_decided = true;
-                    }
-                }
-            }
-        }
-
-        // --- container default as last fallback ---
-        // Only a stream actually flagged `default` in the container counts; if
-        // neither a preference nor the server language matched and nothing is
-        // flagged, there is no default (None).
+        // --- container default, then the first audio track ---
+        // A stream flagged `default` in the container comes first. Without
+        // one (MPEG-TS, so every live channel, never flags a track), the
+        // first audio track is the default, as in Jellyfin's
+        // `MediaStreamSelector.GetDefaultAudioStreamIndex`: clients such as
+        // Moonfin on Roku otherwise guess a track and can play silence. A
+        // filename guess gets no default: its tracks are not the file's.
         if self
             .default_audio_stream_index
             .is_none()
         {
             if let Some(s) = self.default_audio_stream() {
                 self.default_audio_stream_index = Some(s.index);
-            }
-        }
-        if self
-            .default_subtitle_stream_index
-            .is_none()
-        {
-            if let Some(s) = self.default_subtitle_stream() {
-                self.default_subtitle_stream_index = Some(s.index);
-            }
-        }
-
-        // --- subtitle_mode ---
-        self.apply_subtitle_mode(&user.subtitle_mode);
-    }
-
-    /// Modes only decide the *selection* (`default_subtitle_stream_index`); the
-    /// container's per-stream `is_default` flags are metadata and are left
-    /// untouched.
-    fn apply_subtitle_mode(&mut self, mode: &SubtitleMode) {
-        match mode {
-            SubtitleMode::None => {
-                // Never auto-show subtitles
-                self.default_subtitle_stream_index = None;
-            }
-            SubtitleMode::Always => {
-                // If no subtitle is already selected, pick the first non-forced
-                // subtitle.
-                if self
-                    .default_subtitle_stream_index
-                    .is_none()
-                {
-                    let idx = self
-                        .media_streams
-                        .iter()
-                        .find_map(|s| {
-                            if matches!(s.type_, Some(MediaStreamType::Subtitle))
-                                && !s.is_forced
-                            {
-                                Some(s.index)
-                            } else {
-                                None
-                            }
-                        });
-                    if idx.is_some() {
-                        self.default_subtitle_stream_index = idx;
-                    }
-                }
-            }
-            SubtitleMode::OnlyForced => {
-                // Only a forced subtitle may be default; clear any non-forced
-                // default.
-                let forced_idx = self
+            } else if !self.is_filename_guess() {
+                self.default_audio_stream_index = self
                     .media_streams
                     .iter()
-                    .find_map(|s| {
-                        if matches!(s.type_, Some(MediaStreamType::Subtitle))
-                            && s.is_forced
-                        {
-                            Some(s.index)
-                        } else {
-                            None
-                        }
-                    });
-                self.default_subtitle_stream_index = forced_idx;
+                    .find(|s| matches!(s.type_, MediaStreamType::Audio))
+                    .map(|s| s.index);
             }
-            SubtitleMode::Smart => {
-                // Like Default but clear the selection if the subtitle language
-                // already matches the audio language (no translation needed).
-                if let Some(def_idx) = self.default_subtitle_stream_index {
-                    let audio_lang = self
-                        .media_streams
+        }
+        // --- subtitle mode ---
+        // Jellyfin's `MediaStreamSelector.GetDefaultSubtitleStreamIndex`: a
+        // choice already made ("off" included) stands, everything else is the
+        // user's subtitle mode over their preferred languages.
+        if !subtitle_decided {
+            let preferred =
+                preferred_subtitle_languages(user, server_metadata_language);
+            let audio_language = self
+                .default_audio_stream_index
+                .and_then(|idx| {
+                    self.media_streams
                         .iter()
                         .find(|s| {
-                            matches!(s.type_, Some(MediaStreamType::Audio))
-                                && Some(s.index) == self.default_audio_stream_index
+                            s.index == idx && matches!(s.type_, MediaStreamType::Audio)
                         })
-                        .and_then(|s| {
-                            s.language
-                                .clone()
-                        });
+                })
+                .and_then(|s| {
+                    s.language
+                        .as_deref()
+                })
+                .and_then(lang_to_two_letter);
+            self.default_subtitle_stream_index = self.subtitle_for_mode(
+                &user.subtitle_mode,
+                &preferred,
+                audio_language.as_deref(),
+            );
+        }
+    }
 
-                    let sub_lang = self
-                        .media_streams
+    /// The subtitle Jellyfin's `GetDefaultSubtitleStreamIndex` picks for
+    /// `mode`. Streams are ordered as Jellyfin does (a file next to the video
+    /// first, then the file's default flag, then the preferred languages),
+    /// except that addon subtitles ([`MediaStream::from_addon`]) come after the
+    /// file's own tracks: those are always in sync. Addon subtitles still
+    /// count as external, so "Default" mode turns one on when the file has no
+    /// default or forced track. Equal streams keep their order, so the addon
+    /// ranking (release match, then the addon's own order) holds.
+    /// Streams marked [`MediaStream::skip_default_selection`] are never picked.
+    fn subtitle_for_mode(
+        &self,
+        mode: &SubtitleMode,
+        preferred: &[String],
+        audio_language: Option<&str>,
+    ) -> Option<i64> {
+        let language = |s: &MediaStream| {
+            s.language
+                .as_deref()
+                .and_then(lang_to_two_letter)
+        };
+        let undefined = |s: &MediaStream| {
+            s.language
+                .as_deref()
+                .is_none_or(|l| {
+                    l.is_empty()
+                        || ["und", "unknown", "undetermined", "mul", "zxx"]
+                            .iter()
+                            .any(|u| l.eq_ignore_ascii_case(u))
+                })
+        };
+        // An empty preference list means any language, as in Jellyfin.
+        let matches_preferred = |s: &MediaStream| {
+            preferred.is_empty()
+                || language(s).is_some_and(|l| {
+                    preferred
                         .iter()
-                        .find(|s| s.index == def_idx)
-                        .and_then(|s| {
-                            s.language
-                                .clone()
-                        });
-
-                    let audio_two = audio_lang
-                        .as_deref()
-                        .and_then(lang_to_two_letter);
-                    let sub_two = sub_lang
-                        .as_deref()
-                        .and_then(lang_to_two_letter);
-
-                    if audio_two.is_some() && audio_two == sub_two {
-                        // Subtitle language matches audio — no need to display it
-                        self.default_subtitle_stream_index = None;
-                    }
+                        .any(|p| *p == l)
+                })
+        };
+        let rank = |s: &MediaStream| {
+            language(s)
+                .and_then(|l| {
+                    preferred
+                        .iter()
+                        .position(|p| *p == l)
+                })
+                .unwrap_or(usize::MAX)
+        };
+        let mut sorted: Vec<&MediaStream> = self
+            .media_streams
+            .iter()
+            .filter(|s| {
+                matches!(s.type_, MediaStreamType::Subtitle)
+                    && !s.skip_default_selection
+            })
+            .collect();
+        sorted.sort_by_key(|s| {
+            (
+                s.from_addon,
+                !s.is_external,
+                !s.is_default,
+                !(!s.is_forced && matches_preferred(s)),
+                !(s.is_forced && matches_preferred(s)),
+                rank(s),
+                !(s.is_forced && undefined(s)),
+                !s.is_forced,
+                // Not in Jellyfin: text before image, which needs no burn-in.
+                !s.is_text_subtitle_stream(),
+            )
+        });
+        let only_forced = || {
+            sorted
+                .iter()
+                .filter(|s| s.is_forced && (matches_preferred(s) || undefined(s)))
+                .min_by_key(|s| (!matches_preferred(s), !undefined(s)))
+                .copied()
+        };
+        let stream = match mode {
+            SubtitleMode::None => None,
+            SubtitleMode::Default => sorted
+                .iter()
+                .find(|s| s.is_external || s.is_default || s.is_forced)
+                .copied(),
+            SubtitleMode::Smart => {
+                if audio_language.is_some_and(|a| {
+                    preferred
+                        .iter()
+                        .any(|p| p == a)
+                }) {
+                    only_forced()
+                } else {
+                    sorted
+                        .iter()
+                        .find(|s| matches_preferred(s))
+                        .copied()
                 }
             }
-            // Default: do not alter what was already set by prior steps
-            SubtitleMode::Default => {}
-        }
+            SubtitleMode::Always => sorted
+                .iter()
+                .find(|s| !s.is_forced && matches_preferred(s))
+                .copied()
+                .or_else(only_forced),
+            SubtitleMode::OnlyForced => only_forced(),
+        };
+        stream.map(|s| s.index)
     }
 }
 
@@ -3034,6 +3504,15 @@ pub enum ProbeOrigin {
     Ffprobe,
     RemuxDb,
     FilenameGuess,
+    /// A live HLS master playlist ffmpeg refuses by mistake, so the client
+    /// plays the provider's playlist itself: nothing is known about its
+    /// tracks. Temporary, until ffmpeg reads these playlists again
+    /// (https://github.com/FFmpeg/FFmpeg/commit/8191fa0b8c).
+    Passthrough,
+    /// An origin this build doesn't know, from a newer server or one that
+    /// dropped it, so the source still deserializes.
+    #[serde(other)]
+    Other,
 }
 
 #[dto]
@@ -3055,22 +3534,33 @@ impl MediaSourceInfo {
         )
     }
 
+    /// True when the client plays this source's playlist itself, unprobed
+    /// (see [`ProbeOrigin::Passthrough`]).
+    pub fn is_passthrough(&self) -> bool {
+        matches!(
+            self.remux
+                .as_ref()
+                .and_then(|r| r.source),
+            Some(ProbeOrigin::Passthrough)
+        )
+    }
+
     pub fn video_stream(&self) -> Option<&MediaStream> {
         self.media_streams
             .iter()
-            .find(|s| matches!(s.type_, Some(MediaStreamType::Video)))
+            .find(|s| matches!(s.type_, MediaStreamType::Video))
     }
 
     pub fn audio_stream(&self) -> Option<&MediaStream> {
         self.media_streams
             .iter()
-            .find(|s| matches!(s.type_, Some(MediaStreamType::Audio)))
+            .find(|s| matches!(s.type_, MediaStreamType::Audio))
     }
 
     pub fn subtitle_stream(&self) -> Option<&MediaStream> {
         self.media_streams
             .iter()
-            .find(|s| matches!(s.type_, Some(MediaStreamType::Subtitle)))
+            .find(|s| matches!(s.type_, MediaStreamType::Subtitle))
     }
 
     /// Returns the video stream's bitrate, falling back to container total minus
@@ -3087,13 +3577,11 @@ impl MediaSourceInfo {
         let non_video: Vec<&MediaStream> = self
             .media_streams
             .iter()
-            .filter(|s| {
-                !matches!(s.type_, Some(MediaStreamType::Video)) && !s.is_external
-            })
+            .filter(|s| !matches!(s.type_, MediaStreamType::Video) && !s.is_external)
             .collect();
         let all_audio_known = non_video
             .iter()
-            .filter(|s| matches!(s.type_, Some(MediaStreamType::Audio)))
+            .filter(|s| matches!(s.type_, MediaStreamType::Audio))
             .all(|s| {
                 s.bit_rate
                     .is_some()
@@ -3176,6 +3664,51 @@ pub struct UserConfiguration {
     #[default(true)]
     pub enable_next_episode_auto_play: bool,
     pub cast_receiver_id: Option<String>,
+    #[serde(rename = "remux")]
+    pub remux: Option<UserConfigurationRemux>,
+}
+
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+pub struct UserConfigurationRemux {
+    /// Language for titles, descriptions and genre names. Unset (or empty)
+    /// means the server's `preferred_metadata_language`.
+    #[serde(default, deserialize_with = "MetadataLanguage::deserialize_optional")]
+    pub metadata_language: Option<MetadataLanguage>,
+}
+
+impl UserConfiguration {
+    /// Carry over the stored `remux` extension when an incoming config
+    /// omits it, as Jellyfin clients' settings saves do.
+    pub fn keep_remux_extension_from(&mut self, stored: Option<&UserConfiguration>) {
+        if self
+            .remux
+            .is_none()
+        {
+            self.remux = stored.and_then(|s| {
+                s.remux
+                    .clone()
+            });
+        }
+    }
+
+    /// The metadata language this user reads in, when it differs from the
+    /// server default.
+    pub fn metadata_language_override(
+        &self,
+        server_metadata_language: Option<&str>,
+    ) -> Option<MetadataLanguage> {
+        let user = self
+            .remux
+            .as_ref()?
+            .metadata_language
+            .clone()?;
+        let server: Option<MetadataLanguage> = server_metadata_language.and_then(|s| {
+            s.parse()
+                .ok()
+        });
+        (!server.is_some_and(|s| user.is_covered_by(&s))).then_some(user)
+    }
 }
 
 #[skip_serializing_none]
@@ -3317,6 +3850,14 @@ pub enum ImageType {
     Thumb,
 }
 
+/// Jellyfin renders user ids without dashes.
+fn serialize_uuid_simple<S: serde::Serializer>(
+    id: &Uuid,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&id.simple())
+}
+
 #[skip_serializing_none]
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "PascalCase")]
@@ -3326,6 +3867,7 @@ pub struct UserDto {
     pub has_configured_easy_password: bool,
     pub has_configured_password: bool,
     pub has_password: bool,
+    #[serde(serialize_with = "serialize_uuid_simple")]
     pub id: Uuid,
     pub last_activity_date: Option<DateTime<Utc>>,
     pub last_login_date: Option<DateTime<Utc>>,
@@ -3473,6 +4015,35 @@ pub struct UserPolicy {
     pub sync_play_access: SyncPlayUserAccessType,
 }
 
+impl UserPolicy {
+    /// Whether this policy hides any content from the user: filter rules, a
+    /// parental rating limit, or blocked/allowed tags. `CollectionId` and
+    /// `CollectionTag` rules only hide collection rows, not content, so they
+    /// don't count.
+    pub fn restricts_content(&self) -> bool {
+        self.filter_rules
+            .iter()
+            .flat_map(|f| &f.groups)
+            .flat_map(|g| &g.rules)
+            .any(|r| !r.is_collection_visibility())
+            || self
+                .max_parental_rating
+                .is_some()
+            || !self
+                .blocked_tags
+                .is_empty()
+            || !self
+                .allowed_tags
+                .is_empty()
+    }
+}
+
+pub const DEFAULT_ITEMS_LIMIT: u32 = 250;
+
+fn default_items_limit() -> Option<u32> {
+    Some(DEFAULT_ITEMS_LIMIT)
+}
+
 fn default_true() -> bool {
     true
 }
@@ -3509,6 +4080,19 @@ pub struct UpdateUserPassword {
     pub reset_password: Option<bool>,
 }
 
+/// An attachment stream of a media source (Jellyfin `MediaAttachment`).
+#[dto]
+pub struct MediaAttachment {
+    pub codec: Option<String>,
+    pub codec_tag: Option<String>,
+    pub comment: Option<String>,
+    /// Container stream index (ffmpeg's absolute stream index).
+    pub index: i64,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub delivery_url: Option<String>,
+}
+
 #[dto]
 pub struct MediaStream {
     pub aspect_ratio: Option<String>,
@@ -3536,21 +4120,36 @@ pub struct MediaStream {
     pub dv_version_major: Option<i64>,
     pub dv_version_minor: Option<i64>,
     pub el_present_flag: Option<i64>,
+    pub hdr10_plus_present_flag: Option<bool>,
     pub height: Option<i64>,
     #[serde(default)]
     pub index: i64,
     pub is_anamorphic: Option<bool>,
     pub is_avc: Option<bool>,
-    pub is_default: Option<bool>,
+    /// Always sent: Jellyfin 12 clients' models require it.
+    #[serde(default)]
+    pub is_default: bool,
     #[serde(default)]
     pub is_external: bool,
     pub is_external_url: Option<bool>,
+    /// Server-side only: listed for manual choice but never picked as the
+    /// default subtitle, e.g. an addon subtitle named for another episode.
+    #[serde(skip)]
+    pub skip_default_selection: bool,
+    /// Server-side only: a subtitle an addon offers, not a file that belongs
+    /// to the video. It ranks after the file's own tracks.
+    #[serde(skip)]
+    pub from_addon: bool,
     #[serde(default)]
     pub is_forced: bool,
     #[serde(default)]
     pub is_hearing_impaired: bool,
     #[serde(default)]
     pub is_interlaced: bool,
+    /// Jellyfin 12 marks the track in the title's original language. Its
+    /// clients' models require the field, so it is always sent.
+    #[serde(default)]
+    pub is_original: bool,
     #[serde(default, skip_deserializing)]
     pub is_text_subtitle_stream: bool,
     pub language: Option<String>,
@@ -3575,7 +4174,10 @@ pub struct MediaStream {
     pub supports_external_stream: bool,
     pub time_base: Option<String>,
     pub title: Option<String>,
-    pub type_: Option<MediaStreamType>,
+    /// Jellyfin 12 clients' models require it. A stored stream of a kind
+    /// RemuxDB didn't name was saved without one; it reads back as data.
+    #[serde(default = "MediaStreamType::data")]
+    pub type_: MediaStreamType,
     pub video_do_vi_title: Option<String>,
     pub video_range: Option<VideoRange>,
     pub video_range_type: Option<VideoRangeType>,
@@ -3583,6 +4185,113 @@ pub struct MediaStream {
 }
 
 impl MediaStream {
+    /// The video's range from its colour transfer and Dolby Vision
+    /// configuration, as Jellyfin's `MediaStream.GetVideoColorRange` names
+    /// it. Where Jellyfin would say `DOVIInvalid` (a Dolby Vision
+    /// configuration that doesn't match the picture), this names the range of
+    /// the picture itself, which is what a player shows.
+    pub fn video_color_range(&self) -> (VideoRange, VideoRangeType) {
+        let transfer = self
+            .color_transfer
+            .as_deref()
+            .map(str::to_ascii_lowercase);
+        let is_pq = transfer.as_deref() == Some("smpte2084");
+        let is_hlg = transfer.as_deref() == Some("arib-std-b67");
+        let hdr10_plus = self.hdr10_plus_present_flag == Some(true);
+        let base = if is_pq {
+            (
+                VideoRange::Hdr,
+                if hdr10_plus {
+                    VideoRangeType::Hdr10Plus
+                } else {
+                    VideoRangeType::Hdr10
+                },
+            )
+        } else if is_hlg {
+            (VideoRange::Hdr, VideoRangeType::Hlg)
+        } else {
+            (VideoRange::Sdr, VideoRangeType::Sdr)
+        };
+
+        let compat = self.dv_bl_signal_compatibility_id;
+        // A flag that is missing (RemuxDB stores only the profile) is not
+        // taken as absent.
+        let configured = matches!(self.dv_profile, Some(5 | 7 | 8 | 10))
+            && self.rpu_present_flag != Some(0)
+            && self.bl_present_flag != Some(0)
+            && matches!(compat, None | Some(0 | 1 | 2 | 4 | 6));
+        let tagged = self
+            .codec_tag
+            .as_deref()
+            .is_some_and(|tag| {
+                ["dovi", "dvh1", "dvhe", "dav1"]
+                    .iter()
+                    .any(|dv| tag.eq_ignore_ascii_case(dv))
+            });
+        if !configured && !tagged {
+            return base;
+        }
+
+        let with_base = |compat: Option<i64>| match compat {
+            Some(1) => Some((VideoRange::Hdr, VideoRangeType::DoviWithHdr10)),
+            Some(4) => Some((VideoRange::Hdr, VideoRangeType::DoviWithHlg)),
+            Some(2) => Some((VideoRange::Sdr, VideoRangeType::DoviWithSdr)),
+            _ => None,
+        };
+        let dolby_vision = match self.dv_profile {
+            Some(5) => Some((VideoRange::Hdr, VideoRangeType::Dovi)),
+            Some(7) => Some((VideoRange::Hdr, VideoRangeType::DoviWithEl)),
+            Some(8) => with_base(compat),
+            Some(10) if compat == Some(0) => {
+                Some((VideoRange::Hdr, VideoRangeType::Dovi))
+            }
+            Some(10) => with_base(compat),
+            _ => None,
+        };
+        let Some((range, range_type)) = dolby_vision else {
+            return base;
+        };
+
+        let expected_transfer = match range_type {
+            VideoRangeType::DoviWithHdr10 | VideoRangeType::DoviWithEl => {
+                Some("smpte2084")
+            }
+            VideoRangeType::DoviWithHlg => Some("arib-std-b67"),
+            _ => None,
+        };
+        // ffprobe says "bt2020nc", RemuxDB "bt2020_nc".
+        let is = |value: &Option<String>, expected: &str| {
+            value
+                .as_deref()
+                .is_some_and(|value| {
+                    value
+                        .replace('_', "")
+                        .eq_ignore_ascii_case(expected)
+                })
+        };
+        if let Some(expected) = expected_transfer {
+            if !is(&self.color_space, "bt2020nc")
+                || !is(&self.color_transfer, expected)
+                || !is(&self.color_primaries, "bt2020")
+            {
+                return base;
+            }
+        }
+
+        if hdr10_plus {
+            match range_type {
+                VideoRangeType::DoviWithHdr10 => {
+                    return (VideoRange::Hdr, VideoRangeType::DoviWithHdr10Plus);
+                }
+                VideoRangeType::DoviWithEl => {
+                    return (VideoRange::Hdr, VideoRangeType::DoviWithElHdr10Plus);
+                }
+                _ => {}
+            }
+        }
+        (range, range_type)
+    }
+
     pub fn subtitle_codec(&self) -> Option<SubtitleCodec> {
         self.codec
             .as_deref()?
@@ -3610,6 +4319,36 @@ impl MediaStream {
             .map(|c| c.is_text())
             .unwrap_or(true)
     }
+
+    /// Whether an embedded track title such as "[SRT] ENG Forced" names the
+    /// track forced. Some releases say so only in the title and leave the
+    /// container's forced flag unset.
+    pub fn title_marks_forced(title: &str) -> bool {
+        title_words(title).any(|word| word.eq_ignore_ascii_case("forced"))
+    }
+
+    /// Whether an embedded track title such as "[SRT] ENG SDH" names the
+    /// track for the hearing impaired, for releases that leave the
+    /// container's hearing-impaired flag unset.
+    pub fn title_marks_hearing_impaired(title: &str) -> bool {
+        let words: Vec<&str> = title_words(title).collect();
+        words
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case("sdh"))
+            || words
+                .windows(2)
+                .any(|pair| {
+                    pair[0].eq_ignore_ascii_case("hearing")
+                        && pair[1].eq_ignore_ascii_case("impaired")
+                })
+    }
+}
+
+/// The words of a track title: "[SRT] ENG Forced" → "SRT", "ENG", "Forced".
+fn title_words(title: &str) -> impl Iterator<Item = &str> {
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
 }
 
 #[dto]
@@ -3776,7 +4515,7 @@ impl From<stremio::MediaType> for MediaKind {
             stremio::MediaType::Album => Self::Album,
             stremio::MediaType::Artist => Self::Artist,
             stremio::MediaType::Track => Self::Track,
-            stremio::MediaType::Events => Self::TvProgram,
+            stremio::MediaType::Events => Self::TvChannel,
             stremio::MediaType::Other(s) => match s.as_str() {
                 "episode" => Self::Episode,
                 "season" => Self::Season,
@@ -3801,6 +4540,8 @@ pub enum NumericOp {
     NotEq,
     Gt,
     Lt,
+    Gte,
+    Lte,
 }
 
 /// Operators for text/set fields (Genre, Tag, Studio, etc.).
@@ -3836,6 +4577,36 @@ pub enum FilterRule {
         value: f64,
     },
     ParentalRating {
+        op: NumericOp,
+        value: i64,
+    },
+    /// Matches items by their own runtime, in whole minutes. Items without a
+    /// runtime never match.
+    Runtime {
+        op: NumericOp,
+        value: i64,
+    },
+    /// Matches items by their all-time popularity score from RemuxDB (0-100).
+    /// Items without a score never match.
+    Popularity {
+        op: NumericOp,
+        value: f64,
+    },
+    /// Matches items by how many days ago they were added to the library:
+    /// `lt 30` lists what was added in the last 30 days.
+    DateAdded {
+        op: NumericOp,
+        value: i64,
+    },
+    /// Matches series whose status ("continuing", "ended" or "unreleased") is (or is not)
+    /// in the given set.
+    SeriesStatus {
+        op: SetOp,
+        values: Vec<String>,
+    },
+    /// Matches series by their number of seasons, specials not counted. Other
+    /// items have no seasons and never match.
+    SeasonCount {
         op: NumericOp,
         value: i64,
     },
@@ -3891,13 +4662,32 @@ pub enum FilterRule {
         op: SetOp,
         ids: Vec<Uuid>,
     },
+    /// Matches collections that have (or don't have) any of the given tags.
+    /// In a user policy, like `CollectionId`, it shows or hides collection
+    /// rows by tag and never filters their content.
+    CollectionTag {
+        #[serde(default)]
+        op: SetOp,
+        values: Vec<String>,
+    },
     /// Matches items the requesting user has (or has not) marked as a favourite.
     Favorite {
+        value: bool,
+    },
+    /// Matches items the requesting user has (or has not) put on their watchlist.
+    Watchlist {
         value: bool,
     },
     /// Matches items the requesting user has (or has not) played (play_count > 0).
     #[serde(alias = "watched")]
     Played {
+        value: bool,
+    },
+    /// Matches what the requesting user has started but not finished: a movie
+    /// or episode with a resume position, or a series with a played or partly
+    /// watched episode and an aired episode (specials aside) they haven't
+    /// played. Without a requesting user nothing is in progress.
+    InProgress {
         value: bool,
     },
     /// Matches items whose media kind is (or is not) in the given set.
@@ -3906,6 +4696,93 @@ pub enum FilterRule {
     MediaKind {
         op: SetOp,
         values: Vec<String>,
+    },
+    /// Matches items that are coming but not out yet, with a meaning per kind:
+    /// a movie or series whose release date is still to come; an episode
+    /// that is the first not-yet-aired one of a series the requesting user
+    /// follows (has started, or has on their watchlist or favourites). Items
+    /// without a release date never match.
+    Upcoming {
+        value: bool,
+    },
+    /// Recommends titles for the requesting user from what they played
+    /// lately (their play history, including history a media tracker
+    /// imported; an episode counts as its series) and their favorites. Those
+    /// titles give a weight to each attribute of `dimension` they carry: a
+    /// title counts by how much the user liked it (their own rating, else
+    /// its rating; ignored titles not at all), double as a favorite, more
+    /// when newer, and a series by how much of it was played; an attribute
+    /// counts more the fewer titles share it (the rarity weight Similar
+    /// uses). Attributes most of the library has are dropped and only the
+    /// strongest are kept. A title of the same kind as one of those plays
+    /// matches when it shares enough of them (in `genre` mode, also a person
+    /// in common; in `mixed` mode, an actor, director or writer), the
+    /// user may see it and hasn't played it; its rating,
+    /// weighted by its vote count, scales its score. The best `limit`
+    /// matches are kept. The collection lists them best first unless it or
+    /// the client picks another sort. Every field has a default, so
+    /// `{"field": "for_you", "dimension": "director"}` is a full rule.
+    /// Without a requesting user nothing matches.
+    ForYou {
+        #[serde(default)]
+        dimension: ForYouDimension,
+        /// How many of the most recent distinct plays to start from
+        /// (default 50), plus up to as many favorites.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seeds: Option<u32>,
+        /// Ignore plays older than this many days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_days: Option<u32>,
+        /// How many of the strongest attributes to keep (default 12, 4 for
+        /// genres). In `mixed` mode, per dimension, genres keeping at most 4.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        top_attributes: Option<u32>,
+        /// Drop attributes carried by more than this share (0-1) of the
+        /// titles of a kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_share: Option<f64>,
+        /// How many of the kept attributes a title must share (default 1, 2
+        /// for genres).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_overlap: Option<u32>,
+        /// How many of the best matches to keep; 0 keeps them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// One recommendation row per seed: titles like one thing the requesting
+    /// user played lately, ranked the way `ForYou` ranks them. `seed` picks
+    /// what the row is about and `index` which one (1 = the first):
+    /// - `title`: the `index`th most recent distinct play (an episode counts
+    ///   as its series). A title of the same kind matches when it shares at
+    ///   least `min_overlap` of that play's genres, top-billed cast,
+    ///   directors and creators, writers and studios, each weighted by rarity.
+    /// - `genre`, `actor`, `director`, `writer`, `studio`: the `index`th
+    ///   strongest attribute of that dimension in the user's recent plays (as
+    ///   `ForYou` weighs them). A title matches when it has it.
+    ///
+    /// Only plays of the kinds the collection lists count. `name`, when set,
+    /// is the collection's name for the requesting user, with `{seed}`
+    /// replaced by the seed's name (e.g. "Because you watched {seed}").
+    /// Without a requesting user, or a seed at `index`, nothing matches.
+    RecentSeed {
+        #[serde(default)]
+        seed: RecentSeedKind,
+        /// Which seed, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        /// The collection's name for the requesting user; `{seed}` is
+        /// replaced by the seed's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Ignore plays older than this many days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_days: Option<u32>,
+        /// For `title`: how many of the play's attributes a title must share.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_overlap: Option<u32>,
+        /// How many of the best matches to keep; 0 keeps them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
     },
 }
 
@@ -3916,6 +4793,159 @@ pub enum FilterMatchMode {
     #[default]
     All,
     Any,
+}
+
+/// Which attribute of a title a `ForYou` rule recommends by.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForYouDimension {
+    #[default]
+    Genre,
+    /// The top-billed cast.
+    Actor,
+    /// Directors, and the creators of series.
+    Director,
+    Writer,
+    Studio,
+    /// All of the above at once: the strongest attributes of each
+    /// dimension, each weighted by rarity, so a match shares several kinds
+    /// of taste rather than one.
+    Mixed,
+}
+
+/// What a `RecentSeed` row is about.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentSeedKind {
+    /// One recently played title.
+    #[default]
+    Title,
+    Genre,
+    /// A top-billed actor.
+    Actor,
+    /// A director, or the creator of a series.
+    Director,
+    Writer,
+    Studio,
+}
+
+impl RecentSeedKind {
+    /// The `ForYou` dimension of an attribute seed; `None` for `Title`.
+    pub fn dimension(self) -> Option<ForYouDimension> {
+        match self {
+            Self::Title => None,
+            Self::Genre => Some(ForYouDimension::Genre),
+            Self::Actor => Some(ForYouDimension::Actor),
+            Self::Director => Some(ForYouDimension::Director),
+            Self::Writer => Some(ForYouDimension::Writer),
+            Self::Studio => Some(ForYouDimension::Studio),
+        }
+    }
+}
+
+impl FilterRule {
+    /// Whether, in a user policy, this rule decides which collection rows the
+    /// user sees rather than which content.
+    pub fn is_collection_visibility(&self) -> bool {
+        matches!(
+            self,
+            FilterRule::CollectionId { .. } | FilterRule::CollectionTag { .. }
+        )
+    }
+}
+
+impl CollectionFilter {
+    /// Whether the result depends on who asks: a rule on the requesting user's
+    /// own favourites, watchlist or play state. Such a collection has no one
+    /// list of items, so anything shared by all users (its generated poster)
+    /// must not be built from it.
+    pub fn is_per_user(&self) -> bool {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .any(|r| {
+                matches!(
+                    r,
+                    FilterRule::InProgress { .. }
+                        | FilterRule::Favorite { .. }
+                        | FilterRule::Watchlist { .. }
+                        | FilterRule::Played { .. }
+                        | FilterRule::ForYou { .. }
+                        | FilterRule::RecentSeed { .. }
+                )
+            })
+    }
+
+    /// The first ranked rule (`ForYou` or `RecentSeed`) in the filter. A
+    /// collection with one lists its matches best first unless it or the
+    /// client chose another order.
+    pub fn for_you_rule(&self) -> Option<&FilterRule> {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .find(|r| {
+                matches!(r, FilterRule::ForYou { .. } | FilterRule::RecentSeed { .. })
+            })
+    }
+
+    /// The first `RecentSeed` rule with a `name` template.
+    pub fn recent_seed_name_rule(&self) -> Option<&FilterRule> {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .find(|r| matches!(r, FilterRule::RecentSeed { name: Some(_), .. }))
+    }
+
+    /// Whether every item this filter returns is upcoming, which makes the
+    /// server-wide "hide unreleased" setting pointless for it. An AND needs one
+    /// operand that requires `Upcoming`; an OR needs all of its (non-empty)
+    /// operands to, as any other branch could return released items.
+    pub fn requires_upcoming(&self) -> bool {
+        let mut groups = self
+            .groups
+            .iter()
+            .filter(|g| {
+                !g.rules
+                    .is_empty()
+            })
+            .map(FilterGroup::requires_upcoming);
+        match self.match_mode {
+            FilterMatchMode::All => groups.any(|r| r),
+            FilterMatchMode::Any => {
+                let mut seen = false;
+                groups.all(|r| {
+                    seen = true;
+                    r
+                }) && seen
+            }
+        }
+    }
+}
+
+impl FilterGroup {
+    fn requires_upcoming(&self) -> bool {
+        let is_upcoming =
+            |r: &FilterRule| matches!(r, FilterRule::Upcoming { value: true });
+        match self.match_mode {
+            FilterMatchMode::All => self
+                .rules
+                .iter()
+                .any(is_upcoming),
+            FilterMatchMode::Any => self
+                .rules
+                .iter()
+                .all(is_upcoming),
+        }
+    }
 }
 
 /// A group of filter rules combined with their own AND/OR match mode.
@@ -4081,6 +5111,10 @@ pub enum CollectionPosterLayout {
     Row,
     /// Wide artistic scatter with bold angles.
     Scatter,
+    /// Member posters as full-height slices recoloured into the background
+    /// color's palette over a soft color mesh. Portrait for a member of a
+    /// collection of collections, landscape otherwise.
+    Duotone,
 }
 
 /// Stored in `media.collection_image_config` (JSON).
@@ -4097,6 +5131,17 @@ pub enum CollectionPosterLayout {
     derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, AsRef, Deref, Display)
 )]
 pub struct HexColor(String);
+
+/// A collection's Primary image from before it had an image config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionCover {
+    /// An uploaded or provider cover. Saving an image config keeps it as
+    /// the configurator's source image.
+    Uploaded,
+    /// A GIF, served as-is to keep its animation, so it gets no image config.
+    Gif,
+}
 
 /// Stored in `media.collection_image_config` (JSON).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -4124,6 +5169,28 @@ pub struct RemuxInfo {
     pub collection_default_sort: Option<Vec<ItemSortBy>>,
     pub collection_default_sort_order: Option<Vec<SortOrder>>,
     pub image_config: Option<CollectionImageConfig>,
+    /// Set when a collection without an image config already has a cover.
+    pub collection_cover: Option<CollectionCover>,
+    /// Stored display order (`DisplayOrder` sort); `None` sorts last.
+    pub sort_order: Option<i64>,
+    /// Whether the requesting user has this item on their watchlist.
+    pub watchlist: Option<bool>,
+    /// Whether the requesting user ignores this item.
+    pub ignored: Option<bool>,
+    /// The id Stremio addons know this item by, when it has its own: for an
+    /// episode, what stream addons are asked for first (the series' IMDb id
+    /// with the season and episode in TVDB's order, e.g. `tt3121722:2:9`).
+    pub stremio_id: Option<String>,
+}
+
+/// A user's remux-only marks on one item, as returned by the watchlist and
+/// ignore endpoints.
+#[dto]
+pub struct RemuxUserFlags {
+    #[default(false)]
+    pub watchlist: bool,
+    #[default(false)]
+    pub ignored: bool,
 }
 
 #[dto]
@@ -4346,6 +5413,12 @@ pub struct ClientCapabilitiesDto {
     pub supported_commands: Vec<String>,
     pub supports_media_control: bool,
     pub supports_persistent_identifier: bool,
+    #[serde(default)]
+    pub device_profile: Option<DeviceProfile>,
+    #[serde(default)]
+    pub app_store_url: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, default2::Default, Serialize, Deserialize)]
@@ -4470,6 +5543,10 @@ pub enum ItemFilter {
     Likes,
     Dislikes,
     IsFavoriteOrLikes,
+    /// Remux extension.
+    IsWatchlist,
+    /// Remux extension.
+    IsIgnored,
 }
 
 #[derive(
@@ -4593,6 +5670,8 @@ pub enum ItemSortBy {
     AirTime,
     Studio,
     IsFavoriteOrLiked,
+    /// Remux extension: when the item was added to the user's watchlist.
+    DateWatchlisted,
     DateLastContentAdded,
     SeriesDatePlayed,
     ParentIndexNumber,
@@ -4763,16 +5842,24 @@ impl std::str::FromStr for ItemFields {
     Hash,
     strum_macros::Display,
     strum_macros::EnumString,
-    // Default,
+    Default,
 )]
 #[serde(rename_all = "PascalCase")]
 pub enum MediaStreamType {
+    /// Jellyfin's default too (the enum's zero value).
+    #[default]
     Audio,
     Video,
     Subtitle,
     EmbeddedImage,
     Data,
     Lyric,
+}
+
+impl MediaStreamType {
+    fn data() -> Self {
+        Self::Data
+    }
 }
 
 #[derive(
@@ -4827,6 +5914,13 @@ pub enum VideoRangeType {
     DoviWithHlg,
     #[serde(rename = "DOVIWithSDR")]
     DoviWithSdr,
+    /// Profile 7: an HDR10 base layer with an enhancement layer.
+    #[serde(rename = "DOVIWithEL")]
+    DoviWithEl,
+    #[serde(rename = "DOVIWithHDR10Plus")]
+    DoviWithHdr10Plus,
+    #[serde(rename = "DOVIWithELHDR10Plus")]
+    DoviWithElHdr10Plus,
     #[serde(rename = "HDR10Plus")]
     Hdr10Plus,
 }
@@ -4842,7 +5936,65 @@ impl VideoRangeType {
             Self::DoviWithHdr10 => "DOVIWithHDR10",
             Self::DoviWithHlg => "DOVIWithHLG",
             Self::DoviWithSdr => "DOVIWithSDR",
+            Self::DoviWithEl => "DOVIWithEL",
+            Self::DoviWithHdr10Plus => "DOVIWithHDR10Plus",
+            Self::DoviWithElHdr10Plus => "DOVIWithELHDR10Plus",
             Self::Hdr10Plus => "HDR10Plus",
+        }
+    }
+
+    /// The range Jellyfin names `name` (any case).
+    pub fn from_jellyfin_name(name: &str) -> Option<Self> {
+        [
+            Self::Other,
+            Self::Sdr,
+            Self::Hdr10,
+            Self::Hlg,
+            Self::Dovi,
+            Self::DoviWithHdr10,
+            Self::DoviWithHlg,
+            Self::DoviWithSdr,
+            Self::DoviWithEl,
+            Self::DoviWithHdr10Plus,
+            Self::DoviWithElHdr10Plus,
+            Self::Hdr10Plus,
+        ]
+        .into_iter()
+        .find(|range| {
+            range
+                .as_str()
+                .eq_ignore_ascii_case(name)
+        })
+    }
+
+    /// Whether the stream carries Dolby Vision.
+    pub fn is_dolby_vision(&self) -> bool {
+        matches!(
+            self,
+            Self::Dovi
+                | Self::DoviWithHdr10
+                | Self::DoviWithHlg
+                | Self::DoviWithSdr
+                | Self::DoviWithEl
+                | Self::DoviWithHdr10Plus
+                | Self::DoviWithElHdr10Plus
+        )
+    }
+
+    /// The ranges a player without Dolby Vision (or HDR10+) shows the stream
+    /// as, from its base layer: a Dolby Vision file with an HDR10 base layer
+    /// plays as HDR10 there. Plain Dolby Vision has no such layer.
+    pub fn fallbacks(&self) -> &'static [VideoRangeType] {
+        match self {
+            Self::Hdr10Plus | Self::DoviWithHdr10 | Self::DoviWithEl => {
+                &[VideoRangeType::Hdr10]
+            }
+            Self::DoviWithHdr10Plus | Self::DoviWithElHdr10Plus => {
+                &[VideoRangeType::Hdr10Plus, VideoRangeType::Hdr10]
+            }
+            Self::DoviWithHlg => &[VideoRangeType::Hlg],
+            Self::DoviWithSdr => &[VideoRangeType::Sdr],
+            _ => &[],
         }
     }
 }
@@ -4986,6 +6138,9 @@ pub struct HlsVideoQuery {
     /// because the profile isn't available on this request.
     pub video_codec_tag: Option<String>,
     pub audio_codec: Option<String>,
+    /// `ts` or `mp4`: the HLS segment container PlaybackInfo picked from the
+    /// client's transcoding profiles, carried here as in Jellyfin.
+    pub segment_container: Option<String>,
     pub segment_length: Option<i32>,
     pub start_time_ticks: Option<i64>,
     pub max_width: Option<i32>,
@@ -4996,6 +6151,10 @@ pub struct HlsVideoQuery {
     pub subtitle_stream_index: Option<i32>,
     pub subtitle_method: Option<SubtitleDeliveryMethod>,
     pub max_streaming_bitrate: Option<i64>,
+    /// Channel cap for re-encoded audio the client asked for at PlaybackInfo
+    /// time, carried on the transcoding URL like Jellyfin does.
+    pub transcoding_max_audio_channels: Option<i64>,
+    pub max_audio_channels: Option<i64>,
     pub transcode_reasons: Option<String>,
     /// Cumulative runtime ticks up to the start of this segment.
     #[serde(alias = "runtimeTicks")]
@@ -5138,6 +6297,16 @@ pub struct SearchHintsQuery {
     pub is_kids: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
     pub is_sports: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub include_people: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub include_media: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub include_artists: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub include_genres: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_option_bool_from_anything")]
+    pub include_studios: Option<bool>,
 }
 
 #[dto]
@@ -5166,6 +6335,7 @@ pub struct ChannelEditorItem {
     pub id: String,
     pub name: String,
     pub custom_name: Option<String>,
+    pub guide_id: Option<String>,
     pub channel_number: Option<i64>,
     pub sort_order: Option<i64>,
     pub enabled: bool,
@@ -5179,6 +6349,7 @@ pub struct PatchChannelRequest {
     pub enabled: Option<bool>,
     pub sort_order: Option<i64>,
     pub custom_name: Option<String>,
+    pub guide_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5389,6 +6560,18 @@ impl Endpoint for PublicSystemInfo {
     }
 }
 
+/// `GET /system/info`. `ProgramDataPath` is filled for admins only.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GetSystemInfo;
+
+impl Endpoint for GetSystemInfo {
+    type Output = SystemInfo;
+
+    fn path(&self) -> String {
+        "/system/info".into()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RestartServer;
 
@@ -5468,6 +6651,40 @@ impl Endpoint for DeleteDevice {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchDeviceRequest {
+    pub four_k: FourKSupport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PatchDevice {
+    pub id: String,
+    #[serde(rename = "userId")]
+    pub user_id: Uuid,
+    #[serde(skip)]
+    pub patch: PatchDeviceRequest,
+}
+
+impl Endpoint for PatchDevice {
+    type Output = ();
+
+    fn path(&self) -> String {
+        "/remux/devices".into()
+    }
+
+    fn method(&self) -> Method {
+        Method::PATCH
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::to_value(&self.patch).unwrap_or_default())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DeleteUserDevices {
     #[serde(rename = "userId")]
@@ -5498,6 +6715,89 @@ pub struct GetActivityLog {
     pub limit: Option<i64>,
     #[serde(rename = "searchTerm")]
     pub search_term: Option<String>,
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    strum_macros::EnumString,
+    strum_macros::Display,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum LogLevel {
+    #[default]
+    All,
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct LogsResult {
+    pub entries: Vec<LogEntry>,
+    pub has_more: bool,
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetLogs {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub level: LogLevel,
+    pub search: Option<String>,
+}
+
+impl Endpoint for GetLogs {
+    type Output = LogsResult;
+
+    fn path(&self) -> String {
+        "/remux/logs".into()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
+    }
+}
+
+#[cfg(test)]
+mod log_query_tests {
+    use super::{GetLogs, LogLevel};
+
+    #[test]
+    fn query_round_trips_typed_log_level_and_pagination() {
+        let query = GetLogs {
+            limit: Some(200),
+            offset: Some(200),
+            level: LogLevel::Warn,
+            search: None,
+        };
+        let encoded = serde_urlencoded::to_string(&query).unwrap();
+        assert_eq!(encoded, "limit=200&offset=200&level=warn");
+        let decoded: GetLogs = serde_urlencoded::from_str(&encoded).unwrap();
+        assert_eq!(decoded.limit, Some(200));
+        assert_eq!(decoded.offset, Some(200));
+        assert_eq!(decoded.level, LogLevel::Warn);
+        assert_eq!(decoded.search, None);
+    }
 }
 
 impl Endpoint for GetActivityLog {
@@ -6835,6 +8135,295 @@ impl Endpoint for SetUserAddons {
     }
 }
 
+/// What a tracking service can be sent, and what a connection is sent.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerEventKind {
+    PlaybackStart,
+    PlaybackProgress,
+    PlaybackStop,
+    MarkPlayed,
+    MarkUnplayed,
+    MarkFavorite,
+    UnmarkFavorite,
+    Rating,
+}
+
+/// The state of a user's connection to a tracker.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+)]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "TEXT", rename_all = "snake_case")
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerStatus {
+    #[default]
+    Disconnected,
+    Connected,
+    /// Last sync failed for a reason the user cannot fix.
+    Error,
+    /// Credentials rejected. The UI offers a reconnect.
+    AuthExpired,
+}
+
+/// Whether a tracker's last failure was a blip (retryable) or needs
+/// attention (permanent).
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+)]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "TEXT", rename_all = "snake_case")
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerErrorKind {
+    Retryable,
+    Permanent,
+}
+
+/// How a tracker signs in, which decides the connect UI.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+)]
+pub enum TrackerAuthFlow {
+    /// The user pastes a value, described by `connect_fields`.
+    #[serde(rename = "token")]
+    #[strum(serialize = "token")]
+    Token,
+    /// The user enters a code on the provider's site; the server polls.
+    #[serde(rename = "oauth_device_code")]
+    #[strum(serialize = "oauth_device_code")]
+    OAuthDeviceCode,
+    /// Redirect plus callback. Needs a publicly reachable server.
+    #[serde(rename = "oauth_redirect")]
+    #[strum(serialize = "oauth_redirect")]
+    OAuthRedirect,
+}
+
+/// A user's connection to one enabled tracker addon (#207), as listed by
+/// `GET /remux/users/{id}/trackers`. Addons the user has not connected are
+/// listed too, as `Disconnected`, so a client knows what it can offer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerConnection {
+    pub addon_id: Uuid,
+    pub name: String,
+    /// Which connect UI to show.
+    pub auth_flow: TrackerAuthFlow,
+    /// For `token`: the form to fill in, sent back keyed by field id.
+    #[serde(default)]
+    pub connect_fields: Vec<AddonOption>,
+    pub status: MediaTrackerStatus,
+    pub last_success_at: Option<NaiveDateTime>,
+    pub last_error_at: Option<NaiveDateTime>,
+    pub last_error: Option<String>,
+    pub last_error_kind: Option<MediaTrackerErrorKind>,
+    /// What the tracker can be sent.
+    #[serde(default)]
+    pub supported_events: Vec<MediaTrackerEventKind>,
+    /// What this connection is sent. Empty turns pushing off. Before a
+    /// connection exists, what a new one would be sent.
+    #[serde(default)]
+    pub event_filters: Vec<MediaTrackerEventKind>,
+    /// Whether an item no longer watched on the tracker is un-played here,
+    /// when an earlier import found it watched there. Off by default.
+    #[serde(default)]
+    pub mirror_unwatched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerDeviceCode {
+    pub verification_url: String,
+    pub user_code: String,
+    /// Send back to the poll endpoint.
+    pub poll_token: String,
+    /// Seconds. Poll no faster than this.
+    pub interval: u64,
+    /// Seconds until the code expires.
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerDevicePollStatus {
+    /// Not approved yet. Poll again after `interval`.
+    Pending,
+    /// Declined or expired. Start over.
+    Denied,
+    Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerDevicePoll {
+    pub status: TrackerDevicePollStatus,
+    /// Set once `connected`.
+    pub connection: Option<TrackerConnection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GetUserTrackers {
+    pub user_id: Uuid,
+}
+
+impl Endpoint for GetUserTrackers {
+    type Output = Vec<TrackerConnection>;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers", self.user_id)
+    }
+}
+
+/// Connects a tracker that signs in with a pasted token. `fields` holds its
+/// `connectFields`, keyed by id.
+#[derive(Debug, Clone)]
+pub struct ConnectTrackerWithToken {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub fields: serde_json::Value,
+}
+
+impl Endpoint for ConnectTrackerWithToken {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/token",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+    fn body(&self) -> Body {
+        Body::Json(
+            self.fields
+                .clone(),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BeginTrackerDeviceCode {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+}
+
+impl Endpoint for BeginTrackerDeviceCode {
+    type Output = TrackerDeviceCode;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/device",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PollTrackerDeviceCode {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub poll_token: String,
+}
+
+impl Endpoint for PollTrackerDeviceCode {
+    type Output = TrackerDevicePoll;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/device/poll",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "pollToken": self.poll_token }))
+    }
+}
+
+/// Chooses which events a connection is sent.
+#[derive(Debug, Clone)]
+pub struct SetTrackerEvents {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub event_filters: Vec<MediaTrackerEventKind>,
+}
+
+impl Endpoint for SetTrackerEvents {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::PUT
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "eventFilters": self.event_filters }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DisconnectTracker {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+}
+
+impl Endpoint for DisconnectTracker {
+    type Output = ();
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::DELETE
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamResolution {
@@ -7001,6 +8590,79 @@ pub fn common_audio_languages() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+/// ISO 639-2/B code for a language named in English, as add-ons and the
+/// release-name parser report the audio languages of a release (e.g.
+/// AIOStreams' `parsedFile.languages`: "English", "Spanish", "Latino",
+/// "Portuguese (Brazil)"). Regional variants map to their base language
+/// ("Latino" is Latin American Spanish). Labels that say the release has more
+/// audio than listed ("Multi", "Dual Audio", hunch's `mul` / `und`) map to
+/// `mul` / `und`, so callers can tell the list is incomplete. Other labels
+/// ("Dubbed", "Original", "Unknown") and unknown names return `None`.
+pub fn language_code_from_name(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    const INCOMPLETE: &[(&str, &str)] = &[
+        ("mul", "mul"),
+        ("Multi", "mul"),
+        ("Multi Audio", "mul"),
+        ("Multi-Audio", "mul"),
+        ("Dual Audio", "mul"),
+        ("Dual-Audio", "mul"),
+        ("Dual Language", "mul"),
+        ("und", "und"),
+    ];
+    if let Some((_, code)) = INCOMPLETE
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+    {
+        return Some(code);
+    }
+    if let Some((code, _)) = common_audio_languages()
+        .iter()
+        .find(|(_, label)| label.eq_ignore_ascii_case(name))
+    {
+        return Some(code);
+    }
+    const OTHER: &[(&str, &str)] = &[
+        ("Latino", "spa"),
+        ("Portuguese (Brazil)", "por"),
+        ("Bengali", "ben"),
+        ("Bulgarian", "bul"),
+        ("Catalan", "cat"),
+        ("Croatian", "hrv"),
+        ("Czech", "cze"),
+        ("Danish", "dan"),
+        ("Dutch", "dut"),
+        ("Estonian", "est"),
+        ("Finnish", "fin"),
+        ("Flemish", "dut"),
+        ("nl-be", "dut"),
+        ("Greek", "gre"),
+        ("Gujarati", "guj"),
+        ("Hungarian", "hun"),
+        ("Indonesian", "ind"),
+        ("Kannada", "kan"),
+        ("Latvian", "lav"),
+        ("Lithuanian", "lit"),
+        ("Malay", "may"),
+        ("Malayalam", "mal"),
+        ("Marathi", "mar"),
+        ("Norwegian", "nor"),
+        ("Persian", "per"),
+        ("Punjabi", "pan"),
+        ("Serbian", "srp"),
+        ("Slovak", "slo"),
+        ("Slovenian", "slv"),
+        ("Swedish", "swe"),
+        ("Tamil", "tam"),
+        ("Telugu", "tel"),
+        ("Thai", "tha"),
+    ];
+    OTHER
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(name))
+        .map(|(_, code)| *code)
+}
+
 pub fn normalize_lang_code(code: &str) -> String {
     match code
         .to_ascii_lowercase()
@@ -7022,6 +8684,19 @@ pub fn language_label(code: &str) -> String {
         .unwrap_or_else(|| code.to_string())
 }
 
+/// Human-readable label for a [`StreamRule::Bitrate`] condition, e.g. `"> 8.00 Mbps"`.
+pub fn format_bitrate_rule(op: NumericOp, value: i64) -> String {
+    let sym = match op {
+        NumericOp::Eq => "=",
+        NumericOp::NotEq => "≠",
+        NumericOp::Gt => ">",
+        NumericOp::Lt => "<",
+        NumericOp::Gte => "≥",
+        NumericOp::Lte => "≤",
+    };
+    format!("{sym} {:.2} Mbps", value as f64 / 1_000_000.0)
+}
+
 /// Human-readable label for a [`StreamRule::Size`] condition, e.g. `"> 18.63 GiB"`.
 pub fn format_size_rule(op: NumericOp, value: i64) -> String {
     let sym = match op {
@@ -7029,6 +8704,8 @@ pub fn format_size_rule(op: NumericOp, value: i64) -> String {
         NumericOp::NotEq => "≠",
         NumericOp::Gt => ">",
         NumericOp::Lt => "<",
+        NumericOp::Gte => "≥",
+        NumericOp::Lte => "≤",
     };
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
@@ -7064,7 +8741,11 @@ pub enum StreamRule {
     },
     /// Audio track language (ISO 639-2/B code, e.g. "rus", "eng"). Matches if any
     /// audio stream in `probe_data` has a listed language. A stream with no probe
-    /// data passes the rule so unprobed sources are not silently dropped.
+    /// data is judged on the audio languages its add-on reports for the release,
+    /// else on those parsed from the release name; when none says anything, it
+    /// passes the rule so unprobed sources are not silently dropped. A listed
+    /// "Multi" / "Dual Audio" marker means the list is incomplete: a listed
+    /// language still matches, but a miss passes through. Probe data wins.
     AudioLanguage {
         op: SetOp,
         values: Vec<String>,
@@ -7074,6 +8755,27 @@ pub enum StreamRule {
     Addon {
         op: SetOp,
         values: Vec<Uuid>,
+    },
+    /// Subtitle track language (ISO 639-2/B code). Matches if any embedded
+    /// subtitle stream in `probe_data`, or any subtitle the stream itself
+    /// advertises, has a listed language. With neither a match nor probe data
+    /// the stream passes the rule so unprobed sources are not silently dropped.
+    SubtitleLanguage {
+        op: SetOp,
+        values: Vec<String>,
+    },
+    /// Overall bitrate in bits per second: the probed bitrate, or the stream's
+    /// size over its runtime. A stream whose bitrate can't be worked out passes
+    /// the rule so it isn't silently dropped.
+    Bitrate {
+        op: NumericOp,
+        value: i64,
+    },
+    /// Whether the upstream service confirmed the stream is cached (`true`), or
+    /// confirmed it is not (`false`). A stream with no cache information
+    /// passes the rule so it isn't silently dropped.
+    Cached {
+        value: bool,
     },
 }
 
@@ -7258,6 +8960,649 @@ pub struct RefreshItemQuery {
 }
 
 // ---------------------------------------------------------------------------
+// Jellyfin client endpoints used by the web client
+// ---------------------------------------------------------------------------
+
+/// Marks (`favorite`) or unmarks an item as a favorite for a user.
+#[derive(Debug, Clone)]
+pub struct ToggleFavorite {
+    pub user_id: Uuid,
+    pub item_id: Uuid,
+    pub favorite: bool,
+}
+
+impl Endpoint for ToggleFavorite {
+    type Output = UserItemDataDto;
+
+    fn path(&self) -> String {
+        format!("/users/{}/favoriteitems/{}", self.user_id, self.item_id)
+    }
+
+    fn method(&self) -> Method {
+        if self.favorite {
+            Method::POST
+        } else {
+            Method::DELETE
+        }
+    }
+}
+
+/// Adds an item to (`watchlist`) or removes it from a user's watchlist.
+#[derive(Debug, Clone)]
+pub struct ToggleWatchlist {
+    pub user_id: Uuid,
+    pub item_id: Uuid,
+    pub watchlist: bool,
+}
+
+impl Endpoint for ToggleWatchlist {
+    type Output = RemuxUserFlags;
+
+    fn path(&self) -> String {
+        format!("/remux/users/{}/watchlist/{}", self.user_id, self.item_id)
+    }
+
+    fn method(&self) -> Method {
+        if self.watchlist {
+            Method::POST
+        } else {
+            Method::DELETE
+        }
+    }
+}
+
+/// Starts (`ignored`) or stops ignoring an item for a user.
+#[derive(Debug, Clone)]
+pub struct ToggleIgnored {
+    pub user_id: Uuid,
+    pub item_id: Uuid,
+    pub ignored: bool,
+}
+
+impl Endpoint for ToggleIgnored {
+    type Output = RemuxUserFlags;
+
+    fn path(&self) -> String {
+        format!("/remux/users/{}/ignored/{}", self.user_id, self.item_id)
+    }
+
+    fn method(&self) -> Method {
+        if self.ignored {
+            Method::POST
+        } else {
+            Method::DELETE
+        }
+    }
+}
+
+/// Marks (`played`) or unmarks an item as played for a user.
+#[derive(Debug, Clone)]
+pub struct TogglePlayed {
+    pub user_id: Uuid,
+    pub item_id: Uuid,
+    pub played: bool,
+}
+
+impl Endpoint for TogglePlayed {
+    type Output = UserItemDataDto;
+
+    fn path(&self) -> String {
+        format!("/users/{}/playeditems/{}", self.user_id, self.item_id)
+    }
+
+    fn method(&self) -> Method {
+        if self.played {
+            Method::POST
+        } else {
+            Method::DELETE
+        }
+    }
+}
+
+/// Query of `GET /Items/Filters` (Jellyfin `FilterController.GetQueryFiltersLegacy`).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ItemsFiltersQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_item_types: Option<Vec<MediaType>>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub media_types: Option<Vec<MediaType>>,
+}
+
+/// The genres, tags, years and official ratings available below a parent.
+#[derive(Debug, Clone, Default)]
+pub struct GetItemsFilters(pub ItemsFiltersQuery);
+
+impl Endpoint for GetItemsFilters {
+    type Output = QueryFiltersLegacy;
+
+    fn path(&self) -> String {
+        "/items/filters".into()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        &self.0
+    }
+}
+
+/// Query of `GET /Items/Latest` (Jellyfin `UserLibraryController.GetLatestMedia`).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ItemsLatestQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fields: Option<Vec<ItemFields>>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_item_types: Option<Vec<MediaType>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_played: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_type_limit: Option<i64>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_image_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_user_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_items: Option<bool>,
+}
+
+/// Recently added items. Unlike the other list endpoints the response is a bare array.
+#[derive(Debug, Clone, Default)]
+pub struct GetItemsLatest(pub ItemsLatestQuery);
+
+impl Endpoint for GetItemsLatest {
+    type Output = Vec<BaseItemDto>;
+
+    fn path(&self) -> String {
+        "/items/latest".into()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        &self.0
+    }
+}
+
+/// Query of `GET /Genres` (Jellyfin `GenresController.GetGenres`).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct GenresQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_term: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fields: Option<Vec<ItemFields>>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exclude_item_types: Option<Vec<MediaType>>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_item_types: Option<Vec<MediaType>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_favorite: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_type_limit: Option<i64>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_image_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_starts_with_or_greater: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_starts_with: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_less_than: Option<String>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sort_by: Option<Vec<ItemSortBy>>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sort_order: Option<Vec<SortOrder>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_total_record_count: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GetGenres(pub GenresQuery);
+
+impl Endpoint for GetGenres {
+    type Output = QueryResult<BaseItemDto>;
+
+    fn path(&self) -> String {
+        "/genres".into()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        &self.0
+    }
+}
+
+/// Query of `GET /Shows/NextUp` (Jellyfin `TvShowsController.GetNextUp`).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct NextUpQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fields: Option<Vec<ItemFields>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_type_limit: Option<i64>,
+    #[serde(
+        serialize_with = "serialize_comma_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_image_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_user_data: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_up_date_cutoff: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_total_record_count: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_resumable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_rewatching: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GetNextUp(pub NextUpQuery);
+
+impl Endpoint for GetNextUp {
+    type Output = QueryResult<BaseItemDto>;
+
+    fn path(&self) -> String {
+        "/shows/nextup".into()
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        &self.0
+    }
+}
+
+/// Body of `POST /Items/{id}/PlaybackInfo` (Jellyfin `PlaybackInfoDto`).
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PlaybackInfoRequest {
+    pub user_id: Option<Uuid>,
+    pub max_streaming_bitrate: Option<i64>,
+    pub start_time_ticks: Option<i64>,
+    pub audio_stream_index: Option<i32>,
+    pub subtitle_stream_index: Option<i32>,
+    pub max_audio_channels: Option<i32>,
+    pub media_source_id: Option<String>,
+    pub live_stream_id: Option<String>,
+    pub device_profile: Option<DeviceProfile>,
+    pub enable_direct_play: Option<bool>,
+    pub enable_direct_stream: Option<bool>,
+    pub enable_transcoding: Option<bool>,
+    pub allow_video_stream_copy: Option<bool>,
+    pub allow_audio_stream_copy: Option<bool>,
+    pub auto_open_live_stream: Option<bool>,
+}
+
+/// Named `GetPlaybackInfo` because [`PlaybackInfo`] is the playback *report* type.
+#[derive(Debug, Clone)]
+pub struct GetPlaybackInfo {
+    pub item_id: Uuid,
+    pub request: PlaybackInfoRequest,
+}
+
+impl Endpoint for GetPlaybackInfo {
+    type Output = PlaybackInfoResponse;
+
+    fn path(&self) -> String {
+        format!("/items/{}/playbackinfo", self.item_id)
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::to_value(&self.request).unwrap_or_default())
+    }
+}
+
+/// Query shared by the display preferences endpoints. `client` is required by Jellyfin.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct DisplayPreferencesQuery<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<Uuid>,
+    client: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct GetDisplayPreferences {
+    pub id: String,
+    pub user_id: Option<Uuid>,
+    pub client: String,
+}
+
+impl Endpoint for GetDisplayPreferences {
+    type Output = DisplayPreferencesDto;
+
+    fn path(&self) -> String {
+        format!("/displaypreferences/{}", self.id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        DisplayPreferencesQuery {
+            user_id: self.user_id,
+            client: &self.client,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SetDisplayPreferences {
+    pub id: String,
+    pub user_id: Option<Uuid>,
+    pub client: String,
+    pub preferences: DisplayPreferencesDto,
+}
+
+impl Endpoint for SetDisplayPreferences {
+    type Output = ();
+
+    fn path(&self) -> String {
+        format!("/displaypreferences/{}", self.id)
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        DisplayPreferencesQuery {
+            user_id: self.user_id,
+            client: &self.client,
+        }
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::to_value(&self.preferences).unwrap_or_default())
+    }
+}
+
+/// Serializes a query struct with PascalCase keys, the way Jellyfin spells them.
+/// `#[query]` structs keep snake_case field names for serializing.
+fn pascal_case_query<T: Serialize>(query: &T) -> Vec<(String, String)> {
+    let encoded = serde_urlencoded::to_string(query).unwrap_or_default();
+    serde_urlencoded::from_str::<Vec<(String, String)>>(&encoded)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| {
+            let key = key
+                .trim_end_matches('_')
+                .split('_')
+                .map(|word| {
+                    let mut chars = word.chars();
+                    chars
+                        .next()
+                        .map(|c| {
+                            c.to_ascii_uppercase()
+                                .to_string()
+                                + chars.as_str()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect::<String>();
+            (key, value)
+        })
+        .collect()
+}
+
+fn url_with_query(mut url: url::Url, query: &[(String, String)]) -> url::Url {
+    if !query.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(query);
+    }
+    url
+}
+
+/// `POST /sessions/playing`: the player started.
+#[derive(Debug, Clone)]
+pub struct ReportPlaybackStart(pub PlaybackInfo);
+
+impl Endpoint for ReportPlaybackStart {
+    type Output = ();
+
+    fn path(&self) -> String {
+        "/sessions/playing".into()
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::to_value(&self.0).unwrap_or_default())
+    }
+}
+
+/// `POST /sessions/playing/progress`: periodic position/pause/stream updates.
+#[derive(Debug, Clone)]
+pub struct ReportPlaybackProgress(pub PlaybackInfo);
+
+impl Endpoint for ReportPlaybackProgress {
+    type Output = ();
+
+    fn path(&self) -> String {
+        "/sessions/playing/progress".into()
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::to_value(&self.0).unwrap_or_default())
+    }
+}
+
+/// `POST /sessions/playing/stopped`: the player stopped.
+#[derive(Debug, Clone)]
+pub struct ReportPlaybackStopped(pub PlaybackInfo);
+
+impl Endpoint for ReportPlaybackStopped {
+    type Output = ();
+
+    fn path(&self) -> String {
+        "/sessions/playing/stopped".into()
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn body(&self) -> Body {
+        Body::Json(serde_json::to_value(&self.0).unwrap_or_default())
+    }
+}
+
+#[derive(Serialize)]
+struct PingQuery<'a> {
+    #[serde(rename = "playSessionId")]
+    play_session_id: &'a str,
+}
+
+/// `POST /sessions/playing/ping`: keeps a play session alive while paused.
+#[derive(Debug, Clone)]
+pub struct PingPlayback {
+    pub play_session_id: String,
+}
+
+impl Endpoint for PingPlayback {
+    type Output = ();
+
+    fn path(&self) -> String {
+        "/sessions/playing/ping".into()
+    }
+
+    fn method(&self) -> Method {
+        Method::POST
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        PingQuery {
+            play_session_id: &self.play_session_id,
+        }
+    }
+}
+
+/// `GET /shows/{series_id}/episodes`. `start_item_id` counts from that item, inclusive.
+#[derive(Debug, Clone)]
+pub struct GetEpisodes {
+    pub series_id: Uuid,
+    pub query: GetItemsQuery,
+}
+
+impl Endpoint for GetEpisodes {
+    type Output = QueryResult<BaseItemDto>;
+
+    fn path(&self) -> String {
+        format!("/shows/{}/episodes", self.series_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        &self.query
+    }
+}
+
+/// `GET /shows/{series_id}/seasons`.
+#[derive(Debug, Clone)]
+pub struct GetSeasons {
+    pub series_id: Uuid,
+    pub query: GetItemsQuery,
+}
+
+impl Endpoint for GetSeasons {
+    type Output = QueryResult<BaseItemDto>;
+
+    fn path(&self) -> String {
+        format!("/shows/{}/seasons", self.series_id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        &self.query
+    }
+}
+
+/// `GET /videos/{item}/{source}/subtitles/{index}/stream.{format}` as a URL for a
+/// `<track>` element. `api_key` goes in the query because a media element cannot
+/// send an auth header.
+pub fn subtitle_url(
+    base: &url::Url,
+    item_id: Uuid,
+    source_id: Uuid,
+    index: i64,
+    format: &str,
+    api_key: Option<&str>,
+) -> url::Url {
+    let url = base
+        .join(&format!(
+            "videos/{item_id}/{source_id}/subtitles/{index}/stream.{format}"
+        ))
+        .unwrap_or_else(|_| base.clone());
+    let pairs: Vec<(String, String)> = api_key
+        .map(|key| vec![("ApiKey".to_string(), key.to_string())])
+        .unwrap_or_default();
+    url_with_query(url, &pairs)
+}
+
+/// `GET /items/{id}/images/{type}` as a URL for an `<img>` tag. Nothing is fetched.
+pub fn item_image_url(
+    base: &url::Url,
+    item_id: Uuid,
+    image_type: ImageType,
+    query: &ImageQuery,
+) -> url::Url {
+    let url = base
+        .join(&format!("items/{item_id}/images/{image_type}"))
+        .unwrap_or_else(|_| base.clone());
+    url_with_query(url, &pascal_case_query(query))
+}
+
+/// `GET /videos/{id}/stream` as a URL for the player. `api_key` goes in the query
+/// because a media element cannot send an auth header.
+pub fn video_stream_url(
+    base: &url::Url,
+    item_id: Uuid,
+    query: &VideoStreamQuery,
+    api_key: Option<&str>,
+) -> url::Url {
+    let url = base
+        .join(&format!("videos/{item_id}/stream"))
+        .unwrap_or_else(|_| base.clone());
+    let mut pairs = pascal_case_query(query);
+    if let Some(key) = api_key {
+        pairs.push(("ApiKey".into(), key.into()));
+    }
+    url_with_query(url, &pairs)
+}
+
+// ---------------------------------------------------------------------------
 // Remux extension endpoints
 // ---------------------------------------------------------------------------
 
@@ -7303,6 +9648,229 @@ impl Endpoint for RegenerateCollectionImage {
 mod tests {
     use super::*;
 
+    /// Jellyfin for Android sends `"MediaSourceId": ""` on every Play (#893).
+    #[test]
+    fn playback_info_reads_an_empty_media_source_id_as_unset() {
+        let q: PlaybackInfoQuery = serde_json::from_str(
+            r#"{"MaxStreamingBitrate":17337461,"MediaSourceId":"","UserId":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(q.media_source_id, None);
+        assert_eq!(q.max_streaming_bitrate, Some(17337461));
+
+        let id = Uuid::new_v4();
+        let q: PlaybackInfoQuery =
+            serde_json::from_str(&format!(r#"{{"MediaSourceId":"{}"}}"#, id.simple()))
+                .unwrap();
+        assert_eq!(q.media_source_id, Some(id));
+
+        let q: PlaybackInfoQuery =
+            serde_json::from_str(r#"{"MediaSourceId":null}"#).unwrap();
+        assert_eq!(q.media_source_id, None);
+        assert!(
+            serde_json::from_str::<PlaybackInfoQuery>(r#"{"MediaSourceId":"nope"}"#)
+                .is_err()
+        );
+    }
+
+    /// Every `Option<Uuid>` of a `#[query]` struct reads an empty value as
+    /// unset, in a query string too.
+    #[test]
+    fn query_reads_an_empty_uuid_as_unset() {
+        let q: PlaybackInfoQuery =
+            serde_urlencoded::from_str("MediaSourceId=&UserId=x").unwrap();
+        assert_eq!(q.media_source_id, None);
+    }
+
+    #[test]
+    fn duotone_layout_round_trips() {
+        let config: CollectionImageConfig = serde_json::from_str(
+            r##"{"layout":"duotone","background_color":"#1f6feb"}"##,
+        )
+        .unwrap();
+        assert_eq!(config.layout, CollectionPosterLayout::Duotone);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["layout"],
+            serde_json::json!("duotone")
+        );
+        assert_eq!(
+            "duotone".parse::<CollectionPosterLayout>(),
+            Ok(CollectionPosterLayout::Duotone)
+        );
+        assert_eq!(CollectionPosterLayout::Duotone.to_string(), "duotone");
+    }
+
+    #[test]
+    fn only_the_word_forced_in_a_title_marks_it_forced() {
+        assert!(MediaStream::title_marks_forced("[SRT] ENG Forced"));
+        assert!(MediaStream::title_marks_forced("FORCED"));
+        assert!(MediaStream::title_marks_forced("English (forced)"));
+        assert!(!MediaStream::title_marks_forced("[SRT] ENG SDH"));
+        assert!(!MediaStream::title_marks_forced("Unforced"));
+    }
+
+    #[test]
+    fn sdh_or_hearing_impaired_in_a_title_marks_it_hearing_impaired() {
+        assert!(MediaStream::title_marks_hearing_impaired("[SRT] ENG SDH"));
+        assert!(MediaStream::title_marks_hearing_impaired(
+            "English (Hearing Impaired)"
+        ));
+        assert!(!MediaStream::title_marks_hearing_impaired(
+            "[SRT] ENG Forced"
+        ));
+        assert!(!MediaStream::title_marks_hearing_impaired("Hearing"));
+    }
+
+    #[test]
+    fn an_unknown_probe_origin_is_other() {
+        let origin: ProbeOrigin =
+            serde_json::from_value(serde_json::json!("ffprobe")).unwrap();
+        assert_eq!(origin, ProbeOrigin::Ffprobe);
+        let origin: ProbeOrigin =
+            serde_json::from_value(serde_json::json!("something_new")).unwrap();
+        assert_eq!(origin, ProbeOrigin::Other);
+    }
+
+    fn query_pairs(query: &GetItemsQuery) -> Vec<(String, String)> {
+        let encoded = serde_urlencoded::to_string(query).unwrap();
+        serde_urlencoded::from_str(&encoded).unwrap()
+    }
+
+    #[test]
+    fn items_query_is_written_with_pascal_case_names() {
+        let id = Uuid::new_v4();
+        let query = GetItemsQuery {
+            include_item_types: Some(vec![MediaType::Movie, MediaType::Series]),
+            parent_id: Some(id),
+            user_id: Some(id),
+            start_index: Some(5),
+            search_term: Some("matrix".into()),
+            is_watchlist: Some(true),
+            person_ids: Some(vec!["a".into(), "b".into()]),
+            sort_by: Some(vec![ItemSortBy::SortName]),
+            sort_order: Some(vec![SortOrder::Descending]),
+            ..Default::default()
+        };
+        let pairs = query_pairs(&query);
+        let get = |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+
+        assert_eq!(get("IncludeItemTypes"), Some("Movie,Series"));
+        assert_eq!(
+            get("ParentId"),
+            Some(
+                id.to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            get("UserId"),
+            Some(
+                id.to_string()
+                    .as_str()
+            )
+        );
+        assert_eq!(get("StartIndex"), Some("5"));
+        assert_eq!(get("SearchTerm"), Some("matrix"));
+        assert_eq!(get("IsWatchlist"), Some("true"));
+        assert_eq!(get("PersonIds"), Some("a,b"));
+        assert_eq!(get("SortBy"), Some("SortName"));
+        assert_eq!(get("SortOrder"), Some("Descending"));
+        assert!(
+            pairs
+                .iter()
+                .all(|(k, _)| k
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())),
+            "all keys must be PascalCase: {pairs:?}"
+        );
+    }
+
+    #[test]
+    fn items_query_still_reads_every_spelling() {
+        let id = Uuid::new_v4();
+        let expect = |q: GetItemsQuery| {
+            assert_eq!(
+                q.include_item_types,
+                Some(vec![MediaType::Movie, MediaType::Series])
+            );
+            assert_eq!(q.parent_id, Some(id));
+            assert_eq!(q.start_index, Some(5));
+            assert_eq!(
+                q.search_term
+                    .as_deref(),
+                Some("matrix")
+            );
+            assert_eq!(q.is_watchlist, Some(true));
+        };
+        for (types, parent, start, term, watch) in [
+            (
+                "include_item_types",
+                "parent_id",
+                "start_index",
+                "search_term",
+                "is_watchlist",
+            ),
+            (
+                "includeItemTypes",
+                "parentId",
+                "startIndex",
+                "searchTerm",
+                "isWatchlist",
+            ),
+            (
+                "IncludeItemTypes",
+                "ParentId",
+                "StartIndex",
+                "SearchTerm",
+                "IsWatchlist",
+            ),
+            (
+                "includeitemtypes",
+                "parentid",
+                "startindex",
+                "searchterm",
+                "iswatchlist",
+            ),
+        ] {
+            let qs = format!(
+                "{types}=Movie,Series&{parent}={id}&{start}=5&{term}=matrix&{watch}=true"
+            );
+            expect(serde_urlencoded::from_str(&qs).unwrap());
+        }
+
+        // What the SDK writes must be understood by the server's own reader.
+        let written = GetItemsQuery {
+            include_item_types: Some(vec![MediaType::Movie, MediaType::Series]),
+            parent_id: Some(id),
+            start_index: Some(5),
+            search_term: Some("matrix".into()),
+            is_watchlist: Some(true),
+            ..Default::default()
+        };
+        expect(
+            serde_urlencoded::from_str(&serde_urlencoded::to_string(&written).unwrap())
+                .unwrap(),
+        );
+    }
+
+    #[test]
+    fn items_query_limit_defaults_only_when_omitted() {
+        let omitted: GetItemsQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.limit, Some(DEFAULT_ITEMS_LIMIT));
+
+        let explicit: GetItemsQuery = serde_json::from_str(r#"{"Limit":7}"#).unwrap();
+        assert_eq!(explicit.limit, Some(7));
+
+        // Internal constructions are not limited.
+        assert_eq!(GetItemsQuery::default().limit, None);
+    }
+
     #[test]
     fn branding_defaults_to_elegantfin_stylesheets() {
         let css = BrandingOptions::default()
@@ -7347,6 +9915,14 @@ mod tests {
             .unwrap();
         assert_eq!(ids.tmdb, vec![27205]);
         assert_eq!(ids.imdb, vec!["tt1375666".to_string()]);
+    }
+
+    #[test]
+    fn get_items_query_deserializes_season_case_variants() {
+        for query in ["Season=2", "season=2"] {
+            let q: GetItemsQuery = serde_urlencoded::from_str(query).unwrap();
+            assert_eq!(q.season, Some(2));
+        }
     }
 
     #[test]
@@ -7398,7 +9974,6 @@ mod tests {
     fn embedded_subtitle_handling_display_round_trips() {
         for (variant, expected) in [
             (EmbeddedSubtitleHandling::Burn, "Burn"),
-            (EmbeddedSubtitleHandling::Extract, "Extract"),
             (EmbeddedSubtitleHandling::Strip, "Strip"),
         ] {
             assert_eq!(variant.to_string(), expected);
@@ -7410,14 +9985,50 @@ mod tests {
     }
 
     #[test]
+    fn embedded_subtitle_handling_accepts_legacy_extract_alias() {
+        // Existing installs may have persisted "Extract" before it was
+        // removed as a mode — both the strum EnumString parse and serde
+        // deserialize paths must still accept it, landing on Strip.
+        let parsed: EmbeddedSubtitleHandling = "Extract"
+            .parse()
+            .unwrap();
+        assert_eq!(parsed, EmbeddedSubtitleHandling::Strip);
+        let back: EmbeddedSubtitleHandling =
+            serde_json::from_str("\"Extract\"").unwrap();
+        assert_eq!(back, EmbeddedSubtitleHandling::Strip);
+    }
+
+    #[test]
     fn embedded_subtitle_handling_serde_round_trips() {
         for variant in [
             EmbeddedSubtitleHandling::Burn,
-            EmbeddedSubtitleHandling::Extract,
             EmbeddedSubtitleHandling::Strip,
         ] {
             let json = serde_json::to_string(&variant).unwrap();
             let back: EmbeddedSubtitleHandling = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, variant);
+        }
+    }
+
+    /// The dashboard's select uses the `Display` value and the server stores
+    /// the serde one; both must name the same variant.
+    #[test]
+    fn sort_media_sources_mode_round_trips() {
+        for (variant, expected) in [
+            (SortMediaSourcesMode::Disabled, "Disabled"),
+            (SortMediaSourcesMode::Best, "Best"),
+            (SortMediaSourcesMode::Compatibility, "Compatibility"),
+            (SortMediaSourcesMode::Quality, "Quality"),
+            (SortMediaSourcesMode::AddonOrder, "AddonOrder"),
+        ] {
+            assert_eq!(variant.to_string(), expected);
+            let parsed: SortMediaSourcesMode = expected
+                .parse()
+                .unwrap();
+            assert_eq!(parsed, variant);
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            let back: SortMediaSourcesMode = serde_json::from_str(&json).unwrap();
             assert_eq!(back, variant);
         }
     }
@@ -7453,6 +10064,18 @@ mod tests {
         assert!(!refresh.replace_all_images);
         assert!(refresh.recursive);
         assert!(!refresh.regenerate_trickplay);
+    }
+
+    #[test]
+    fn video_stream_query_reads_max_streaming_bitrate() {
+        // The progressive transcode URL that decision.rs hands out carries the
+        // cap as `MaxStreamingBitrate`; the stream endpoint has to see it.
+        let stream: VideoStreamQuery = serde_urlencoded::from_str(
+            "VideoCodec=h264&MaxStreamingBitrate=8000000&VideoBitRate=6000000",
+        )
+        .unwrap();
+        assert_eq!(stream.max_streaming_bitrate, Some(8_000_000));
+        assert_eq!(stream.video_bit_rate, Some(6_000_000));
     }
 
     #[test]
@@ -7594,6 +10217,27 @@ mod tests {
     }
 
     #[test]
+    fn language_code_from_name_maps_addon_language_names() {
+        assert_eq!(language_code_from_name("English"), Some("eng"));
+        assert_eq!(language_code_from_name("spanish"), Some("spa"));
+        assert_eq!(language_code_from_name("Latino"), Some("spa"));
+        assert_eq!(language_code_from_name("Portuguese (Brazil)"), Some("por"));
+        assert_eq!(language_code_from_name("French"), Some("fre"));
+        assert_eq!(language_code_from_name("Dutch"), Some("dut"));
+        // Names hunch gives for release-name tags.
+        assert_eq!(language_code_from_name("Catalan"), Some("cat"));
+        assert_eq!(language_code_from_name("nl-be"), Some("dut"));
+        // Markers of more audio than listed.
+        for label in ["Multi", "MULTi", "Dual Audio", "mul"] {
+            assert_eq!(language_code_from_name(label), Some("mul"), "{label}");
+        }
+        assert_eq!(language_code_from_name("und"), Some("und"));
+        for label in ["Dubbed", "Original", "Unknown", ""] {
+            assert_eq!(language_code_from_name(label), None, "{label}");
+        }
+    }
+
+    #[test]
     fn normalize_lang_code_maps_terminologic_to_bibliographic() {
         assert_eq!(normalize_lang_code("fra"), "fre");
         assert_eq!(normalize_lang_code("DEU"), "ger");
@@ -7622,6 +10266,40 @@ mod tests {
     }
 
     #[test]
+    fn format_bitrate_rule_shows_megabits() {
+        assert_eq!(format_bitrate_rule(NumericOp::Gt, 8_000_000), "> 8.00 Mbps");
+        assert_eq!(format_bitrate_rule(NumericOp::Lt, 2_500_000), "< 2.50 Mbps");
+    }
+
+    #[test]
+    fn new_stream_rules_round_trip_through_json() {
+        let rules = [
+            (
+                StreamRule::SubtitleLanguage {
+                    op: SetOp::In,
+                    values: vec!["por".to_string()],
+                },
+                serde_json::json!({"field": "subtitle_language", "op": "in", "values": ["por"]}),
+            ),
+            (
+                StreamRule::Bitrate {
+                    op: NumericOp::Lt,
+                    value: 8_000_000,
+                },
+                serde_json::json!({"field": "bitrate", "op": "lt", "value": 8_000_000}),
+            ),
+            (
+                StreamRule::Cached { value: true },
+                serde_json::json!({"field": "cached", "value": true}),
+            ),
+        ];
+        for (rule, json) in rules {
+            assert_eq!(serde_json::to_value(&rule).unwrap(), json);
+            assert_eq!(serde_json::from_value::<StreamRule>(json).unwrap(), rule);
+        }
+    }
+
+    #[test]
     fn format_size_rule_falls_back_to_mib() {
         let v = 500 * 1024 * 1024;
         assert_eq!(format_size_rule(NumericOp::Gt, v), "> 500.00 MiB");
@@ -7633,26 +10311,26 @@ mod tests {
             e_tag: uuid::Uuid::new_v4(),
             media_streams: vec![
                 MediaStream {
-                    type_: Some(MediaStreamType::Audio),
+                    type_: MediaStreamType::Audio,
                     index: 1,
                     language: Some("eng".to_string()),
                     ..Default::default()
                 },
                 MediaStream {
-                    type_: Some(MediaStreamType::Audio),
+                    type_: MediaStreamType::Audio,
                     index: 2,
                     language: Some("fra".to_string()),
                     ..Default::default()
                 },
                 MediaStream {
-                    type_: Some(MediaStreamType::Subtitle),
+                    type_: MediaStreamType::Subtitle,
                     index: 3,
                     language: Some("fra".to_string()),
                     is_text_subtitle_stream: true,
                     ..Default::default()
                 },
                 MediaStream {
-                    type_: Some(MediaStreamType::Subtitle),
+                    type_: MediaStreamType::Subtitle,
                     index: 4,
                     language: Some("eng".to_string()),
                     is_text_subtitle_stream: true,
@@ -7667,31 +10345,157 @@ mod tests {
         UserConfiguration::default()
     }
 
-    /// No prefs, no server language, nothing flagged → no default stream
-    /// indexes (None).
+    fn user_cfg_with_metadata_language(lang: &str) -> UserConfiguration {
+        UserConfiguration {
+            remux: Some(UserConfigurationRemux {
+                metadata_language: (!lang.is_empty()).then(|| {
+                    lang.parse()
+                        .unwrap()
+                }),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn metadata_language_override_when_user_differs_from_server() {
+        let cfg = user_cfg_with_metadata_language("es");
+        assert_eq!(
+            cfg.metadata_language_override(Some("en")),
+            Some(
+                "es".parse()
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn metadata_language_override_none_when_user_matches_server() {
+        let cfg = user_cfg_with_metadata_language("EN");
+        assert_eq!(cfg.metadata_language_override(Some("en")), None);
+    }
+
+    #[test]
+    fn metadata_language_override_none_when_unset_or_empty() {
+        assert_eq!(user_cfg().metadata_language_override(Some("en")), None);
+        let cfg = user_cfg_with_metadata_language("");
+        assert_eq!(cfg.metadata_language_override(Some("en")), None);
+    }
+
+    #[test]
+    fn metadata_language_override_when_server_unset() {
+        let cfg = user_cfg_with_metadata_language("fr");
+        assert_eq!(
+            cfg.metadata_language_override(None),
+            Some(
+                "fr".parse()
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn keep_remux_extension_fills_omitted_extension_only() {
+        let stored = user_cfg_with_metadata_language("es");
+        let mut incoming = user_cfg();
+        incoming.keep_remux_extension_from(Some(&stored));
+        assert_eq!(incoming.remux, stored.remux);
+
+        let mut explicit = user_cfg_with_metadata_language("");
+        explicit.keep_remux_extension_from(Some(&stored));
+        assert_eq!(
+            explicit
+                .remux
+                .unwrap()
+                .metadata_language,
+            None
+        );
+    }
+
+    #[test]
+    fn user_configuration_rejects_an_invalid_metadata_language() {
+        let json = serde_json::json!({ "remux": { "metadata_language": "english" } });
+        assert!(serde_json::from_value::<UserConfiguration>(json).is_err());
+        let json = serde_json::json!({ "remux": { "metadata_language": "" } });
+        let cfg: UserConfiguration = serde_json::from_value(json).unwrap();
+        assert_eq!(cfg.remux, Some(UserConfigurationRemux::default()));
+    }
+
+    #[test]
+    fn user_configuration_remux_round_trips_under_remux_key() {
+        let cfg = user_cfg_with_metadata_language("es");
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["remux"]["metadata_language"], "es");
+        let back: UserConfiguration = serde_json::from_value(json).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    /// No prefs, no server language, nothing flagged → the first audio track
+    /// is the default, as in Jellyfin, and no subtitle is.
     #[test]
     fn resolve_no_container_default_when_nothing_flagged() {
         let mut src = source_with_subs();
         src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
-        assert_eq!(src.default_audio_stream_index, None);
+        assert_eq!(src.default_audio_stream_index, Some(1));
         assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// A live MPEG-TS channel flags no track. Its audio is still the default,
+    /// or some clients (Moonfin on Roku) play it silent.
+    #[test]
+    fn resolve_an_unflagged_live_channel_defaults_to_its_audio() {
+        let mut src = MediaSourceInfo {
+            media_streams: vec![
+                MediaStream {
+                    type_: MediaStreamType::Video,
+                    index: 0,
+                    ..Default::default()
+                },
+                MediaStream {
+                    type_: MediaStreamType::Audio,
+                    index: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
+        assert_eq!(src.default_audio_stream_index, Some(1));
+        assert!(
+            !src.media_streams[1].is_default,
+            "the container's flag is left as it is"
+        );
+    }
+
+    /// A filename guess's tracks are not the file's, so they get no default.
+    #[test]
+    fn resolve_a_filename_guess_gets_no_default_audio() {
+        let mut src = source_with_subs();
+        src.remux = Some(MediaSourceRemuxInfo {
+            source: Some(ProbeOrigin::FilenameGuess),
+            ..Default::default()
+        });
+        src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
+        assert_eq!(src.default_audio_stream_index, None);
     }
 
     /// A flagged stream is the container default.
     #[test]
     fn resolve_flagged_stream_is_container_default() {
         let mut src = source_with_subs();
-        src.media_streams[3].is_default = Some(true); // eng sub (index 4) flagged
+        src.media_streams[3].is_default = true; // eng sub (index 4) flagged
         src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
-        assert_eq!(src.default_audio_stream_index, None); // audio unflagged
+        assert_eq!(src.default_audio_stream_index, Some(1)); // audio unflagged: first
         assert_eq!(src.default_subtitle_stream_index, Some(4));
     }
 
-    /// User subtitle preference overrides the container default.
+    /// In "Always" mode the user's subtitle language wins.
     #[test]
     fn resolve_subtitle_preference_overrides_container_default() {
         let mut src = source_with_subs();
+        src.media_streams[2].is_default = true; // fra sub flagged
         let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
         cfg.subtitle_language_preference = Some("eng".to_string());
         src.resolve_default_streams(&cfg, None, None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, Some(4));
@@ -7705,14 +10509,14 @@ mod tests {
     fn resolve_subtitle_prefers_text_over_image_in_same_language() {
         fn source(image_first: bool) -> MediaSourceInfo {
             let image = MediaStream {
-                type_: Some(MediaStreamType::Subtitle),
+                type_: MediaStreamType::Subtitle,
                 index: 0,
                 language: Some("eng".to_string()),
                 codec: Some("pgssub".to_string()),
                 ..Default::default()
             };
             let text = MediaStream {
-                type_: Some(MediaStreamType::Subtitle),
+                type_: MediaStreamType::Subtitle,
                 index: 1,
                 language: Some("eng".to_string()),
                 codec: Some("subrip".to_string()),
@@ -7728,6 +10532,7 @@ mod tests {
             }
         }
         let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
         cfg.subtitle_language_preference = Some("eng".to_string());
 
         let mut image_first = source(true);
@@ -7748,15 +10553,9 @@ mod tests {
     #[test]
     fn resolve_server_language_fallback() {
         let mut src = source_with_subs();
-        src.resolve_default_streams(
-            &user_cfg(),
-            Some("fr"),
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
+        src.resolve_default_streams(&cfg, Some("fr"), None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, Some(3));
     }
 
@@ -7766,6 +10565,7 @@ mod tests {
     fn resolve_empty_string_pref_is_unset() {
         let mut src = source_with_subs();
         let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
         cfg.subtitle_language_preference = Some(String::new());
         src.resolve_default_streams(&cfg, Some("fr"), None, None, None, None, None);
         assert_eq!(src.default_subtitle_stream_index, Some(3));
@@ -7802,7 +10602,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(src2.default_audio_stream_index, None);
+        assert_eq!(src2.default_audio_stream_index, Some(1));
         assert_eq!(src2.default_subtitle_stream_index, None);
     }
 
@@ -7816,6 +10616,218 @@ mod tests {
         src.resolve_default_streams(&cfg, None, None, None, None, Some(2), Some(4));
         assert_eq!(src.default_audio_stream_index, Some(2));
         assert_eq!(src.default_subtitle_stream_index, Some(4));
+    }
+
+    fn languages(
+        audio: Option<&str>,
+        subtitle: Option<RememberedSubtitle>,
+    ) -> RememberedLanguages {
+        RememberedLanguages {
+            audio: audio.map(str::to_string),
+            subtitle,
+            ..Default::default()
+        }
+    }
+
+    fn resolve_with(
+        src: &mut MediaSourceInfo,
+        cfg: &UserConfiguration,
+        remembered_audio: Option<i64>,
+        languages: &RememberedLanguages,
+    ) {
+        src.resolve_default_streams_remembering(
+            cfg,
+            None,
+            None,
+            None,
+            None,
+            remembered_audio,
+            None,
+            languages,
+        );
+    }
+
+    /// The language the user last chose picks the matching track of *this*
+    /// release, even when the remembered index points at another language.
+    #[test]
+    fn remembered_language_beats_a_remembered_index() {
+        let mut src = source_with_subs();
+        // Index 1 is English here, but the user last chose French.
+        resolve_with(&mut src, &user_cfg(), Some(1), &languages(Some("fr"), None));
+        assert_eq!(src.default_audio_stream_index, Some(2));
+    }
+
+    /// A language the release has no track for is skipped: the index (or the
+    /// language preferences) decide instead of an unrelated track.
+    #[test]
+    fn remembered_language_missing_in_the_release_falls_through() {
+        // The index belongs to another release: it must not pick an
+        // unrelated language here.
+        let mut src = source_with_subs();
+        resolve_with(&mut src, &user_cfg(), Some(2), &languages(Some("de"), None));
+        assert_eq!(
+            src.default_audio_stream_index,
+            Some(1),
+            "the first track, not the other release's index"
+        );
+        let mut cfg = user_cfg();
+        cfg.play_default_audio_track = false;
+        cfg.audio_language_preference = Some("eng".to_string());
+        let mut src = source_with_subs();
+        resolve_with(&mut src, &cfg, Some(2), &languages(Some("de"), None));
+        assert_eq!(
+            src.default_audio_stream_index,
+            Some(1),
+            "the configured preference decides"
+        );
+        // Rows saved before languages existed still use their index.
+        let mut src = source_with_subs();
+        resolve_with(&mut src, &user_cfg(), Some(2), &languages(None, None));
+        assert_eq!(src.default_audio_stream_index, Some(2));
+    }
+
+    /// A remembered "off" is not undone by a subtitle mode that would pick a
+    /// track on its own.
+    #[test]
+    fn remembered_subtitles_off_beats_the_subtitle_mode() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
+        let mut src = source_with_subs();
+        resolve_with(
+            &mut src,
+            &cfg,
+            None,
+            &languages(None, Some(RememberedSubtitle::Off)),
+        );
+        assert_eq!(src.default_subtitle_stream_index, None);
+        let mut src = source_with_subs();
+        resolve_with(&mut src, &cfg, None, &languages(None, None));
+        assert!(
+            src.default_subtitle_stream_index
+                .is_some()
+        );
+    }
+
+    /// An explicit request from the client still wins over a remembered
+    /// language, and turning remembering off ignores it.
+    #[test]
+    fn remembered_language_yields_to_the_client_and_to_the_setting() {
+        let mut src = source_with_subs();
+        src.resolve_default_streams_remembering(
+            &user_cfg(),
+            None,
+            None,
+            Some(1),
+            None,
+            None,
+            None,
+            &languages(Some("fr"), None),
+        );
+        assert_eq!(src.default_audio_stream_index, Some(1));
+
+        let mut cfg = user_cfg();
+        cfg.remember_audio_selections = false;
+        cfg.remember_subtitle_selections = false;
+        let mut src = source_with_subs();
+        resolve_with(
+            &mut src,
+            &cfg,
+            None,
+            &languages(Some("fr"), Some(RememberedSubtitle::Language("fr".into()))),
+        );
+        assert_eq!(src.default_audio_stream_index, Some(1));
+        assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// A remembered index only counts on the source it was saved on. Another
+    /// release of the same title can hold a different language at the same
+    /// position, so it gets the original-language default instead.
+    #[test]
+    fn remembered_index_only_applies_to_its_own_source() {
+        let saved_on = source_with_subs(); // index 1 = English
+        let mut other = source_with_subs();
+        other.media_streams[0].language = Some("rus".to_string()); // index 1
+        other.media_streams[1].language = Some("eng".to_string()); // index 2
+        let mut cfg = user_cfg();
+        cfg.play_default_audio_track = true;
+        let remembered = RememberedLanguages {
+            indexes_source: Some(saved_on.id),
+            ..Default::default()
+        };
+        let resolve = |src: &mut MediaSourceInfo| {
+            src.resolve_default_streams_remembering(
+                &cfg,
+                None,
+                Some("en"),
+                None,
+                None,
+                Some(1),
+                Some(3),
+                &remembered,
+            )
+        };
+
+        let mut src = saved_on.clone();
+        resolve(&mut src);
+        assert_eq!(src.default_audio_stream_index, Some(1));
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+
+        let mut src = other.clone();
+        resolve(&mut src);
+        assert_eq!(
+            src.default_audio_stream_index,
+            Some(2),
+            "the original language decides, not index 1 (Russian here)"
+        );
+        assert_eq!(
+            src.default_subtitle_stream_index, None,
+            "the subtitle index belongs to the other release too"
+        );
+    }
+
+    /// Subtitles follow the remembered language, and "off" stays off even when
+    /// the container flags a subtitle as default.
+    #[test]
+    fn remembered_subtitle_language_and_off() {
+        let mut src = source_with_subs();
+        resolve_with(
+            &mut src,
+            &user_cfg(),
+            None,
+            &languages(None, Some(RememberedSubtitle::Language("fr".into()))),
+        );
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+
+        let mut src = source_with_subs();
+        src.media_streams[3].is_default = true;
+        resolve_with(
+            &mut src,
+            &user_cfg(),
+            None,
+            &languages(None, Some(RememberedSubtitle::Off)),
+        );
+        assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    #[test]
+    fn remembered_subtitle_round_trips_through_its_stored_form() {
+        assert_eq!(
+            RememberedSubtitle::parse("off"),
+            Some(RememberedSubtitle::Off)
+        );
+        assert_eq!(
+            RememberedSubtitle::parse("fra"),
+            Some(RememberedSubtitle::Language("fr".into()))
+        );
+        assert_eq!(RememberedSubtitle::parse(""), None);
+        for stored in ["off", "fr"] {
+            assert_eq!(
+                RememberedSubtitle::parse(stored)
+                    .unwrap()
+                    .as_stored(),
+                stored
+            );
+        }
     }
 
     /// PlayDefaultAudioTrack=true selects the track matching the title's
@@ -7834,7 +10846,7 @@ mod tests {
     #[test]
     fn resolve_play_default_audio_track_falls_back_to_container_default() {
         let mut src = source_with_subs();
-        src.media_streams[0].is_default = Some(true); // eng audio index 1 flagged
+        src.media_streams[0].is_default = true; // eng audio index 1 flagged
         let mut cfg = user_cfg();
         cfg.play_default_audio_track = true;
         // "deu" not present in the source → container default (index 1) wins
@@ -7847,7 +10859,7 @@ mod tests {
     #[test]
     fn resolve_play_default_audio_track_no_original_language_uses_container_default() {
         let mut src = source_with_subs();
-        src.media_streams[0].is_default = Some(true); // eng audio index 1 flagged
+        src.media_streams[0].is_default = true; // eng audio index 1 flagged
         let mut cfg = user_cfg();
         cfg.play_default_audio_track = true;
         src.resolve_default_streams(&cfg, None, None, None, None, None, None);
@@ -7898,12 +10910,280 @@ mod tests {
         assert_eq!(src2.default_subtitle_stream_index, None);
     }
 
+    #[test]
+    fn dolby_vision_is_named_by_its_profile_and_base_layer() {
+        let video =
+            |profile: Option<i64>, compat: Option<i64>, transfer: &str| MediaStream {
+                type_: MediaStreamType::Video,
+                dv_profile: profile,
+                dv_bl_signal_compatibility_id: compat,
+                rpu_present_flag: profile.map(|_| 1),
+                bl_present_flag: profile.map(|_| 1),
+                color_transfer: Some(transfer.to_string()),
+                color_space: Some("bt2020nc".to_string()),
+                color_primaries: Some("bt2020".to_string()),
+                ..Default::default()
+            };
+        let range = |stream: MediaStream| {
+            stream
+                .video_color_range()
+                .1
+        };
+        assert_eq!(range(video(None, None, "smpte2084")), VideoRangeType::Hdr10);
+        assert_eq!(
+            range(video(None, None, "arib-std-b67")),
+            VideoRangeType::Hlg
+        );
+        assert_eq!(
+            range(video(Some(5), Some(0), "smpte2084")),
+            VideoRangeType::Dovi
+        );
+        assert_eq!(
+            range(video(Some(7), Some(6), "smpte2084")),
+            VideoRangeType::DoviWithEl
+        );
+        assert_eq!(
+            range(video(Some(8), Some(1), "smpte2084")),
+            VideoRangeType::DoviWithHdr10
+        );
+        assert_eq!(
+            range(video(Some(8), Some(4), "arib-std-b67")),
+            VideoRangeType::DoviWithHlg
+        );
+        assert_eq!(
+            range(video(Some(8), Some(2), "bt709")),
+            VideoRangeType::DoviWithSdr
+        );
+        assert_eq!(
+            range(video(Some(10), Some(0), "smpte2084")),
+            VideoRangeType::Dovi
+        );
+
+        let mut hdr10_plus = video(Some(8), Some(1), "smpte2084");
+        hdr10_plus.hdr10_plus_present_flag = Some(true);
+        assert_eq!(range(hdr10_plus), VideoRangeType::DoviWithHdr10Plus);
+
+        // A configuration that doesn't match the picture names the picture.
+        assert_eq!(range(video(Some(8), Some(1), "bt709")), VideoRangeType::Sdr);
+        assert_eq!(
+            range(video(Some(8), Some(6), "smpte2084")),
+            VideoRangeType::Hdr10
+        );
+
+        // An MP4's Dolby Vision sample entry is enough.
+        let mut tagged = video(None, None, "smpte2084");
+        tagged.codec_tag = Some("dvh1".to_string());
+        tagged.dv_profile = Some(8);
+        tagged.dv_bl_signal_compatibility_id = Some(1);
+        assert_eq!(range(tagged), VideoRangeType::DoviWithHdr10);
+    }
+
+    /// A source with one embedded English subtitle (index 2) and two addon
+    /// subtitles appended after it: Dutch (3) and English (4).
+    fn source_with_addon_subs() -> MediaSourceInfo {
+        let subtitle = |index, lang: &str, is_external| MediaStream {
+            type_: MediaStreamType::Subtitle,
+            index,
+            language: Some(lang.to_string()),
+            codec: Some("subrip".to_string()),
+            is_external,
+            ..Default::default()
+        };
+        MediaSourceInfo {
+            media_streams: vec![
+                MediaStream {
+                    type_: MediaStreamType::Audio,
+                    index: 1,
+                    language: Some("eng".to_string()),
+                    ..Default::default()
+                },
+                subtitle(2, "eng", false),
+                subtitle(3, "nld", true),
+                subtitle(4, "eng", true),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Jellyfin's "Default" mode turns on an external subtitle, in the
+    /// preferred language first, and nothing when there is no external,
+    /// default or forced one.
+    #[test]
+    fn default_mode_turns_on_an_external_subtitle_like_jellyfin() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_language_preference = Some("nld".to_string());
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+
+        let mut src = source_with_addon_subs();
+        src.media_streams
+            .retain(|s| !s.is_external);
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// The file's own subtitles come before addon ones: a default-flagged
+    /// embedded track wins in "Default", an embedded track in the preferred
+    /// language wins in "Always".
+    #[test]
+    fn embedded_subtitles_outrank_addon_subtitles() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_language_preference = Some("eng".to_string());
+        let addon = |src: &mut MediaSourceInfo| {
+            for s in &mut src.media_streams {
+                s.from_addon = s.is_external;
+            }
+        };
+
+        let mut src = source_with_addon_subs();
+        addon(&mut src);
+        src.media_streams[1].is_default = true;
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(2));
+
+        cfg.subtitle_mode = SubtitleMode::Always;
+        let mut src = source_with_addon_subs();
+        addon(&mut src);
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(2));
+
+        // Nothing of the file's own flagged: "Default" turns on the addon one.
+        cfg.subtitle_mode = SubtitleMode::Default;
+        let mut src = source_with_addon_subs();
+        addon(&mut src);
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(4));
+    }
+
+    /// A remembered index that now names a subtitle for another episode is
+    /// not picked automatically; an explicit request still is.
+    #[test]
+    fn a_remembered_index_skips_a_subtitle_marked_skip() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::OnlyForced;
+        cfg.remember_subtitle_selections = true;
+        let mut src = source_with_addon_subs();
+        src.media_streams[2].skip_default_selection = true;
+        src.resolve_default_streams(&cfg, None, None, None, None, None, Some(3));
+        assert_eq!(src.default_subtitle_stream_index, None);
+
+        let mut src = source_with_addon_subs();
+        src.media_streams[2].skip_default_selection = true;
+        src.resolve_default_streams(&cfg, None, None, None, Some(3), None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+    }
+
+    /// A remembered language keeps the file's own track over an addon one,
+    /// even when the addon one is text and the file's is an image.
+    #[test]
+    fn a_remembered_language_keeps_the_files_own_track() {
+        let mut src = source_with_addon_subs();
+        src.media_streams[1].codec = Some("pgssub".to_string());
+        src.media_streams[3].from_addon = true;
+        let stream = src
+            .best_subtitle_for_language("en")
+            .map(|s| s.index);
+        assert_eq!(stream, Some(2));
+    }
+
+    /// A subtitle marked `skip_default_selection` (named for another episode)
+    /// stays listed but is never picked.
+    #[test]
+    fn a_subtitle_marked_skip_is_never_the_default() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
+        cfg.subtitle_language_preference = Some("nld".to_string());
+        let mut src = source_with_addon_subs();
+        src.media_streams[2].skip_default_selection = true;
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, None);
+    }
+
+    /// "Always" takes the first full subtitle in the preferred language,
+    /// external first; "Smart" turns nothing on when the audio is already in
+    /// that language.
+    #[test]
+    fn always_and_smart_follow_the_preferred_language() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_language_preference = Some("eng".to_string());
+        cfg.subtitle_mode = SubtitleMode::Always;
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(4));
+
+        cfg.subtitle_mode = SubtitleMode::Smart;
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(
+            src.default_subtitle_stream_index, None,
+            "audio is English already"
+        );
+
+        cfg.subtitle_language_preference = Some("nld".to_string());
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+    }
+
+    /// Subtitle mode "None" also ignores a remembered subtitle, as in
+    /// Jellyfin; a subtitle the client asks for still wins.
+    #[test]
+    fn none_mode_ignores_remembered_subtitles_but_not_a_request() {
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::None;
+        cfg.remember_subtitle_selections = true;
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, Some(4));
+        assert_eq!(src.default_subtitle_stream_index, None);
+
+        let mut src = source_with_addon_subs();
+        src.resolve_default_streams(&cfg, None, None, None, Some(3), None, Some(4));
+        assert_eq!(src.default_subtitle_stream_index, Some(3));
+    }
+
+    /// A subtitle language preference picks the full track, not a forced-only
+    /// one listed before it.
+    #[test]
+    fn a_preferred_language_skips_its_forced_only_tracks() {
+        let subtitle = |index, codec: &str, is_forced| MediaStream {
+            type_: MediaStreamType::Subtitle,
+            index,
+            language: Some("eng".to_string()),
+            codec: Some(codec.to_string()),
+            is_forced,
+            ..Default::default()
+        };
+        let source = || MediaSourceInfo {
+            media_streams: vec![
+                subtitle(3, "pgssub", true),
+                subtitle(4, "subrip", true),
+                subtitle(5, "pgssub", false),
+                subtitle(6, "subrip", false),
+            ],
+            ..Default::default()
+        };
+        let mut cfg = user_cfg();
+        cfg.subtitle_mode = SubtitleMode::Always;
+        cfg.subtitle_language_preference = Some("eng".to_string());
+
+        let mut src = source();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(6));
+
+        // Forced only: the text one of the two forced tracks.
+        cfg.subtitle_mode = SubtitleMode::OnlyForced;
+        let mut src = source();
+        src.resolve_default_streams(&cfg, None, None, None, None, None, None);
+        assert_eq!(src.default_subtitle_stream_index, Some(4));
+    }
+
     /// Resolving must never rewrite per-stream is_default flags.
     #[test]
     fn resolve_leaves_stream_flags_untouched() {
         let mut src = source_with_subs();
-        src.media_streams[3].is_default = Some(true); // eng sub index 4
-        let flags_before: Vec<Option<bool>> = src
+        src.media_streams[3].is_default = true; // eng sub index 4
+        let flags_before: Vec<bool> = src
             .media_streams
             .iter()
             .map(|s| s.is_default)
@@ -7911,7 +11191,7 @@ mod tests {
         let mut cfg = user_cfg();
         cfg.subtitle_language_preference = Some("fra".to_string());
         src.resolve_default_streams(&cfg, Some("fr"), None, None, None, None, None);
-        let flags_after: Vec<Option<bool>> = src
+        let flags_after: Vec<bool> = src
             .media_streams
             .iter()
             .map(|s| s.is_default)
@@ -8045,6 +11325,395 @@ mod tests {
                 .to_query_value()
                 .as_deref(),
             Some("VideoRotationNotSupported,AudioChannelsNotSupported")
+        );
+    }
+
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    #[test]
+    fn metadata_rules_round_trip_as_snake_case_fields() {
+        for (json, rule) in [
+            (
+                serde_json::json!({"field": "runtime", "op": "lte", "value": 100}),
+                FilterRule::Runtime {
+                    op: NumericOp::Lte,
+                    value: 100,
+                },
+            ),
+            (
+                serde_json::json!({"field": "popularity", "op": "gte", "value": 40.0}),
+                FilterRule::Popularity {
+                    op: NumericOp::Gte,
+                    value: 40.0,
+                },
+            ),
+            (
+                serde_json::json!({"field": "date_added", "op": "lt", "value": 7}),
+                FilterRule::DateAdded {
+                    op: NumericOp::Lt,
+                    value: 7,
+                },
+            ),
+            (
+                serde_json::json!({"field": "series_status", "op": "is", "values": ["ended"]}),
+                FilterRule::SeriesStatus {
+                    op: SetOp::Is,
+                    values: vec!["ended".into()],
+                },
+            ),
+            (
+                serde_json::json!({"field": "season_count", "op": "eq", "value": 1}),
+                FilterRule::SeasonCount {
+                    op: NumericOp::Eq,
+                    value: 1,
+                },
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<FilterRule>(json.clone()).unwrap(),
+                rule
+            );
+            assert_eq!(serde_json::to_value(&rule).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn a_collection_filter_on_user_marks_depends_on_who_asks() {
+        let with = |rule| CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(with(FilterRule::InProgress { value: true }).is_per_user());
+        assert!(with(FilterRule::Watchlist { value: true }).is_per_user());
+        assert!(with(FilterRule::Favorite { value: true }).is_per_user());
+        assert!(with(FilterRule::Played { value: false }).is_per_user());
+        assert!(
+            with(FilterRule::ForYou {
+                dimension: ForYouDimension::Genre,
+                seeds: None,
+                window_days: None,
+                top_attributes: None,
+                max_share: None,
+                min_overlap: None,
+                limit: None,
+            })
+            .is_per_user()
+        );
+        assert!(!with(FilterRule::HasTrailer { value: true }).is_per_user());
+        assert!(!CollectionFilter::default().is_per_user());
+    }
+
+    #[test]
+    fn for_you_rule_needs_only_its_field() {
+        let rule: FilterRule = serde_json::from_str(r#"{"field":"for_you"}"#).unwrap();
+        assert_eq!(
+            rule,
+            FilterRule::ForYou {
+                dimension: ForYouDimension::Genre,
+                seeds: None,
+                window_days: None,
+                top_attributes: None,
+                max_share: None,
+                min_overlap: None,
+                limit: None,
+            }
+        );
+        let rule: FilterRule = serde_json::from_str(
+            r#"{"field":"for_you","dimension":"director","seeds":5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "for_you", "dimension": "director", "seeds": 5})
+        );
+        let filter = CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule.clone()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(filter.for_you_rule(), Some(&rule));
+        assert_eq!(CollectionFilter::default().for_you_rule(), None);
+    }
+
+    #[test]
+    fn for_you_mixed_dimension_round_trips() {
+        let mixed: FilterRule =
+            serde_json::from_str(r#"{"field":"for_you","dimension":"mixed"}"#).unwrap();
+        assert!(matches!(
+            mixed,
+            FilterRule::ForYou {
+                dimension: ForYouDimension::Mixed,
+                min_overlap: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&mixed).unwrap(),
+            serde_json::json!({"field": "for_you", "dimension": "mixed"})
+        );
+    }
+
+    #[test]
+    fn recent_seed_rule_round_trips_and_is_per_user() {
+        let rule: FilterRule = serde_json::from_str(
+            r#"{"field":"recent_seed","seed":"actor","index":2,"name":"More with {seed}"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Actor,
+                index: Some(2),
+                name: Some("More with {seed}".into()),
+                window_days: None,
+                min_overlap: None,
+                limit: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "recent_seed", "seed": "actor", "index": 2, "name": "More with {seed}"})
+        );
+        let bare: FilterRule =
+            serde_json::from_str(r#"{"field":"recent_seed"}"#).unwrap();
+        assert!(matches!(
+            bare,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Title,
+                name: None,
+                ..
+            }
+        ));
+        let filter = |rule: FilterRule| CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(filter(rule.clone()).is_per_user());
+        assert_eq!(filter(rule.clone()).for_you_rule(), Some(&rule));
+        assert_eq!(filter(rule.clone()).recent_seed_name_rule(), Some(&rule));
+        assert_eq!(filter(bare).recent_seed_name_rule(), None);
+        assert_eq!(RecentSeedKind::Title.dimension(), None);
+        assert_eq!(
+            RecentSeedKind::Director.dimension(),
+            Some(ForYouDimension::Director)
+        );
+    }
+
+    #[test]
+    fn watchlist_rule_round_trips_as_a_snake_case_field() {
+        let rule: FilterRule =
+            serde_json::from_str(r#"{"field":"watchlist","value":true}"#).unwrap();
+        assert_eq!(rule, FilterRule::Watchlist { value: true });
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "watchlist", "value": true})
+        );
+    }
+
+    #[test]
+    fn in_progress_rule_round_trips_as_a_snake_case_field() {
+        let json = serde_json::json!({"field": "in_progress", "value": true});
+        let rule: FilterRule = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(rule, FilterRule::InProgress { value: true });
+        assert_eq!(serde_json::to_value(&rule).unwrap(), json);
+    }
+
+    #[test]
+    fn watchlist_and_ignored_toggle_between_post_and_delete() {
+        let (user_id, item_id) = (id(1), id(2));
+        let watch = ToggleWatchlist {
+            user_id,
+            item_id,
+            watchlist: true,
+        };
+        assert_eq!(watch.method(), Method::POST);
+        assert_eq!(
+            ToggleWatchlist {
+                watchlist: false,
+                ..watch.clone()
+            }
+            .method(),
+            Method::DELETE
+        );
+        assert_eq!(
+            watch.path(),
+            format!("/remux/users/{user_id}/watchlist/{item_id}")
+        );
+        let ignore = ToggleIgnored {
+            user_id,
+            item_id,
+            ignored: false,
+        };
+        assert_eq!(ignore.method(), Method::DELETE);
+        assert_eq!(
+            ignore.path(),
+            format!("/remux/users/{user_id}/ignored/{item_id}")
+        );
+    }
+
+    #[test]
+    fn items_query_reads_watchlist_and_ignored_from_either_form() {
+        let filtered = |filter| GetItemsQuery {
+            filters: Some(vec![filter]),
+            ..Default::default()
+        };
+        assert_eq!(filtered(ItemFilter::IsWatchlist).watchlist(), Some(true));
+        assert_eq!(filtered(ItemFilter::IsIgnored).ignored(), Some(true));
+        let explicit = GetItemsQuery {
+            is_watchlist: Some(false),
+            is_ignored: Some(false),
+            filters: Some(vec![ItemFilter::IsWatchlist, ItemFilter::IsIgnored]),
+            ..Default::default()
+        };
+        assert_eq!(explicit.watchlist(), Some(false));
+        assert_eq!(explicit.ignored(), Some(false));
+        let bare = GetItemsQuery::default();
+        assert_eq!((bare.watchlist(), bare.ignored()), (None, None));
+    }
+
+    #[test]
+    fn favorite_and_played_toggle_between_post_and_delete() {
+        let (user_id, item_id) = (id(1), id(2));
+        let on = ToggleFavorite {
+            user_id,
+            item_id,
+            favorite: true,
+        };
+        let off = ToggleFavorite {
+            favorite: false,
+            ..on.clone()
+        };
+        assert_eq!(on.method(), Method::POST);
+        assert_eq!(off.method(), Method::DELETE);
+        assert_eq!(
+            on.path(),
+            format!("/users/{user_id}/favoriteitems/{item_id}")
+        );
+
+        let played = TogglePlayed {
+            user_id,
+            item_id,
+            played: true,
+        };
+        assert_eq!(played.method(), Method::POST);
+        assert_eq!(
+            TogglePlayed {
+                played: false,
+                ..played.clone()
+            }
+            .method(),
+            Method::DELETE
+        );
+        assert_eq!(
+            played.path(),
+            format!("/users/{user_id}/playeditems/{item_id}")
+        );
+    }
+
+    #[test]
+    fn latest_query_uses_jellyfin_parameter_names() {
+        let ep = GetItemsLatest(ItemsLatestQuery {
+            parent_id: Some(id(3)),
+            include_item_types: Some(vec![MediaType::Movie, MediaType::Series]),
+            limit: Some(12),
+            group_items: Some(false),
+            ..Default::default()
+        });
+        let query = ep.query();
+        let get = |k: &str| {
+            query
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("Limit"), Some("12"));
+        assert_eq!(get("GroupItems"), Some("false"));
+        assert_eq!(get("IncludeItemTypes"), Some("Movie%2CSeries"));
+        assert_eq!(query.len(), 4, "unset options must not be sent: {query:?}");
+    }
+
+    #[test]
+    fn display_preferences_send_client_and_user_as_query() {
+        let get = GetDisplayPreferences {
+            id: "usersettings".into(),
+            user_id: Some(id(4)),
+            client: "remux-web".into(),
+        };
+        assert_eq!(get.path(), "/displaypreferences/usersettings");
+        assert_eq!(
+            get.query(),
+            vec![
+                ("UserId".to_string(), id(4).to_string()),
+                ("Client".to_string(), "remux-web".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn playback_info_body_is_pascal_case_and_skips_unset_fields() {
+        let body = serde_json::to_value(PlaybackInfoRequest {
+            enable_direct_play: Some(true),
+            max_streaming_bitrate: Some(8_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"EnableDirectPlay": true, "MaxStreamingBitrate": 8000000})
+        );
+        let ep = GetPlaybackInfo {
+            item_id: id(5),
+            request: PlaybackInfoRequest::default(),
+        };
+        assert_eq!(ep.method(), Method::POST);
+        assert_eq!(ep.path(), format!("/items/{}/playbackinfo", id(5)));
+    }
+
+    #[test]
+    fn image_url_spells_query_keys_like_jellyfin() {
+        let base = url::Url::parse("http://remux.local:3000/").unwrap();
+        let url = item_image_url(
+            &base,
+            id(6),
+            ImageType::Primary,
+            &ImageQuery {
+                max_width: Some(300),
+                fill_height: Some(450),
+                quality: Some(80),
+                ..Default::default()
+            },
+        );
+        assert_eq!(url.path(), format!("/items/{}/images/primary", id(6)));
+        assert_eq!(url.query(), Some("FillHeight=450&MaxWidth=300&Quality=80"));
+    }
+
+    #[test]
+    fn video_stream_url_carries_static_flag_and_api_key() {
+        let base = url::Url::parse("http://remux.local:3000/").unwrap();
+        let url = video_stream_url(
+            &base,
+            id(7),
+            &VideoStreamQuery {
+                static_: Some(true),
+                media_source_id: Some(id(8)),
+                ..Default::default()
+            },
+            Some("secret"),
+        );
+        assert_eq!(url.path(), format!("/videos/{}/stream", id(7)));
+        assert_eq!(
+            url.query(),
+            Some(format!("Static=true&MediaSourceId={}&ApiKey=secret", id(8)).as_str())
         );
     }
 }

@@ -1,5 +1,6 @@
 pub mod button;
 pub mod card;
+pub mod discover_catalogs;
 pub mod drag_and_drop_list;
 pub mod filters;
 pub mod form;
@@ -13,13 +14,14 @@ pub mod tasks;
 
 pub use button::{Button, ButtonVariant};
 pub use card::Card;
+pub use discover_catalogs::{DiscoverCatalogModal, WindowModal};
 pub use drag_and_drop_list::DragAndDropList;
-pub use filters::{FilterRuleEditor, TagChipInput};
+pub use filters::{CollectionRuleEditor, FilterRuleEditor, TagChipInput};
 pub use form::{FormActions, FormGroup, Switch, ToggleRow};
 pub use metrics::MetricsCard;
 pub use modal::{ConfirmDialog, Modal};
 pub use pagination::PaginationBar;
-pub use server_info::{MediaStatsCard, ServerInfoCard};
+pub use server_info::{KvRow, MediaStatsCard, ServerInfoCard};
 pub use sessions::{ActivityCard, SessionsCard};
 pub use states::{EmptyState, ErrorAlert, LoadingText, SuccessAlert};
 pub use tasks::TasksCard;

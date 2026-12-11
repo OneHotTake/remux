@@ -1,7 +1,7 @@
-#![allow(warnings)]
-
 extern crate self as remux_sdks;
 
+pub mod anilist;
+pub mod cinemeta;
 pub mod deezer;
 pub mod introdb;
 pub mod kitsu;
@@ -9,6 +9,7 @@ pub mod remux;
 pub mod remuxdb;
 pub mod stremio;
 pub mod tmdb;
+pub mod trakt;
 
 mod rate_limit;
 
@@ -18,11 +19,16 @@ pub use rate_limit::SharedRateLimit;
 use http::{Extensions, HeaderMap, HeaderValue, Method, header};
 use itertools::Itertools;
 use remux_utils::Secret;
-use reqwest_middleware::{ClientBuilder as MwClientBuilder, ClientWithMiddleware};
+use reqwest_middleware::{
+    ClientBuilder as MwClientBuilder, ClientWithMiddleware, Error as MiddlewareError,
+};
 pub use reqwest_retry::policies::ExponentialBackoff;
-use reqwest_retry::{RetryPolicy, RetryTransientMiddleware};
+use reqwest_retry::{
+    RetryPolicy, RetryTransientMiddleware, Retryable, RetryableStrategy,
+    default_on_request_failure, default_on_request_success,
+};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use std::{collections::HashMap, fmt, iter, ops, sync::Arc, time::Duration};
+use std::{fmt, iter, ops, sync::Arc, time::Duration};
 #[cfg(not(target_arch = "wasm32"))]
 use {md5, remux_utils::Store};
 
@@ -30,6 +36,20 @@ use {md5, remux_utils::Store};
 static HTTP_CACHE: std::sync::LazyLock<Store> =
     std::sync::LazyLock::new(|| Store::new_weighted(32 * 1024 * 1024)); // 32 MB weight cap
 
+#[cfg(not(target_arch = "wasm32"))]
+const SHARED_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(not(target_arch = "wasm32"))]
+static SHARED_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(SHARED_HTTP_REQUEST_TIMEOUT)
+            .build()
+            .expect("failed to build shared HTTP client")
+    });
+
+#[cfg(target_arch = "wasm32")]
 static SHARED_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
     std::sync::LazyLock::new(reqwest::Client::new);
 
@@ -307,6 +327,26 @@ impl RetryPolicy for DynRetryPolicy {
     }
 }
 
+/// Keeps retrying transient upstream failures, but never retries a request
+/// that already exceeded the client's deadline. A retry after a timeout turns
+/// one bounded request into several consecutive timeout windows.
+struct NoTimeoutRetryStrategy;
+
+impl RetryableStrategy for NoTimeoutRetryStrategy {
+    fn handle(
+        &self,
+        result: &Result<reqwest::Response, MiddlewareError>,
+    ) -> Option<Retryable> {
+        match result {
+            Err(MiddlewareError::Reqwest(error)) if error.is_timeout() => {
+                Some(Retryable::Fatal)
+            }
+            Ok(response) => default_on_request_success(response),
+            Err(error) => default_on_request_failure(error),
+        }
+    }
+}
+
 fn build_mw(
     retry: Option<Arc<dyn RetryPolicy + Send + Sync>>,
     default_retry_after: Duration,
@@ -314,10 +354,12 @@ fn build_mw(
 ) -> ClientWithMiddleware {
     let builder = MwClientBuilder::new(SHARED_HTTP_CLIENT.clone());
     let builder = match retry {
-        Some(policy) => builder.with(
-            RetryTransientMiddleware::new_with_policy(DynRetryPolicy(policy))
-                .with_retry_log_level(tracing::Level::DEBUG),
-        ),
+        Some(policy) => {
+            builder.with(RetryTransientMiddleware::new_with_policy_and_strategy(
+                DynRetryPolicy(policy),
+                NoTimeoutRetryStrategy,
+            ))
+        }
         None => builder,
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -326,6 +368,59 @@ fn build_mw(
         shared_rate_limit,
     });
     builder.build()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod retry_strategy_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timed_out_request_is_not_retried() {
+        let server = httpmock::MockServer::start();
+        let _slow = server.mock(|when, then| {
+            when.path("/slow");
+            then.status(200)
+                .delay(Duration::from_secs(1));
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let error = client
+            .get(server.url("/slow"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout());
+
+        let retryable =
+            NoTimeoutRetryStrategy.handle(&Err(MiddlewareError::Reqwest(error)));
+        assert!(matches!(retryable, Some(Retryable::Fatal)));
+    }
+
+    #[tokio::test]
+    async fn connection_failure_remains_retryable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener
+            .local_addr()
+            .unwrap();
+        drop(listener);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let error = client
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_connect());
+
+        let retryable =
+            NoTimeoutRetryStrategy.handle(&Err(MiddlewareError::Reqwest(error)));
+        assert!(matches!(retryable, Some(Retryable::Transient)));
+    }
 }
 
 #[derive(Clone)]
@@ -438,6 +533,29 @@ impl<A: Auth + Clone> RestClient<A> {
         self
     }
 
+    /// The url `endpoint` is requested at, which is also its cache key.
+    pub fn url<EP: Endpoint>(&self, endpoint: &EP) -> url::Url {
+        let path = endpoint.path();
+        let mut url = self
+            .base
+            .join(path.trim_matches('/'))
+            .unwrap();
+        // query() returns already-percent-encoded key=value pairs from serde_urlencoded.
+        // Reassemble them into a raw query string and set it directly — feeding them
+        // into query_pairs_mut().extend_pairs() would double-encode the values
+        // (e.g. comma → %2C → %252C), breaking TMDB's append_to_response parameter.
+        let query = endpoint.query();
+        if !query.is_empty() {
+            let qs: String = query
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            url.set_query(Some(&qs));
+        }
+        url
+    }
+
     pub async fn execute<EP: Endpoint + Clone>(
         &self,
         endpoint: EP,
@@ -473,24 +591,7 @@ impl<A: Auth + Clone> RestClient<A> {
         endpoint: EP,
         on_response: impl FnOnce(u16, &str),
     ) -> Result<Arc<EP::Output>, ClientError> {
-        let path = endpoint.path();
-        let mut url = self
-            .base
-            .join(path.trim_matches('/'))
-            .unwrap();
-        // query() returns already-percent-encoded key=value pairs from serde_urlencoded.
-        // Reassemble them into a raw query string and set it directly — feeding them
-        // into query_pairs_mut().extend_pairs() would double-encode the values
-        // (e.g. comma → %2C → %252C), breaking TMDB's append_to_response parameter.
-        let query = endpoint.query();
-        if !query.is_empty() {
-            let qs: String = query
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("&");
-            url.set_query(Some(&qs));
-        }
+        let url = self.url(&endpoint);
 
         #[cfg(not(target_arch = "wasm32"))]
         let cache_key = endpoint

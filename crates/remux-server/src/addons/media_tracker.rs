@@ -102,30 +102,7 @@ pub type MediaTrackerResult<T> = std::result::Result<T, MediaTrackerError>;
 
 /// Unit a per-user event filter is expressed in. Serialised into
 /// `user_media_trackers.event_filters`, so renaming a variant is a migration.
-#[derive(
-    strum_macros::EnumString,
-    strum_macros::Display,
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum MediaTrackerEventKind {
-    PlaybackStart,
-    PlaybackProgress,
-    PlaybackStop,
-    MarkPlayed,
-    MarkUnplayed,
-    MarkFavorite,
-    UnmarkFavorite,
-    Rating,
-}
+pub use remux_sdks::remux::MediaTrackerEventKind;
 
 /// One thing that happened to one item, for one user.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +110,7 @@ pub enum MediaTrackerEvent {
     PlaybackStart {
         position_ticks: i64,
     },
+    /// Sent only when playback pauses or resumes, never for plain progress.
     PlaybackProgress {
         position_ticks: i64,
         is_paused: bool,
@@ -195,6 +173,9 @@ pub struct MediaTrackerTarget {
     pub series: Option<Box<MediaTrackerTarget>>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
+    /// Seconds, when known. Providers that track progress as a percentage
+    /// need it to turn a position into one.
+    pub runtime_secs: Option<i64>,
 }
 
 /// Whether any id here is one a media tracker could key on. `ExternalIds`
@@ -231,16 +212,7 @@ pub type MediaTrackerCredentials = remux_utils::Secret<serde_json::Value>;
 
 /// Drives which connect UI the dashboard renders, without it knowing the
 /// provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthFlow {
-    /// User pastes a value, described by `connect_fields`.
-    Token,
-    /// User enters a code on the provider's site; server polls. Suits TV
-    /// clients with no browser.
-    OAuthDeviceCode,
-    /// Redirect plus callback. Needs a publicly reachable server.
-    OAuthRedirect,
-}
+pub use remux_sdks::remux::TrackerAuthFlow as AuthFlow;
 
 #[derive(Debug, Clone)]
 pub struct DeviceAuthStart {
@@ -418,8 +390,19 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
         &self,
         _creds: &MediaTrackerCredentials,
         _ctx: &MediaTrackerCtx,
-    ) -> MediaTrackerResult<Vec<RemoteWatch>> {
+    ) -> MediaTrackerResult<RemoteHistory> {
         Err(MediaTrackerError::unsupported("history import"))
+    }
+
+    /// A cheap token that changes whenever anything `import_history` reads
+    /// changes, so a scheduled import can skip a user with nothing new. `None`
+    /// when the provider offers no such thing, which means always import.
+    async fn activity_marker(
+        &self,
+        _creds: &MediaTrackerCredentials,
+        _ctx: &MediaTrackerCtx,
+    ) -> MediaTrackerResult<Option<String>> {
+        Ok(None)
     }
 
     /// `None` for a full sweep.
@@ -451,11 +434,25 @@ pub trait MediaTrackerAddon: AddonKind + Send + Sync {
     }
 }
 
+/// What `import_history` read from a provider.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteHistory {
+    pub watches: Vec<RemoteWatch>,
+    /// Whether `watches` is everything the provider has. `false` when the
+    /// read stopped early (a page cap, say): such a list can still add
+    /// watched state, but an item missing from it says nothing.
+    pub complete: bool,
+}
+
 /// One item's user data read back from a provider, by `import_history` and
 /// `pull_changes`.
 #[derive(Debug, Clone)]
 pub struct RemoteWatch {
     pub ids: db::ExternalIds,
+    /// The provider's own id for the movie, or for the series of an
+    /// episode, when it has one. It names the item on the provider however
+    /// the item matches the library.
+    pub provider_id: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
     pub watched: bool,
@@ -625,6 +622,7 @@ mod tests {
             series: None,
             season: None,
             episode: None,
+            runtime_secs: None,
         }
     }
 
@@ -718,6 +716,7 @@ mod tests {
     #[test]
     fn remote_user_data_can_carry_a_favourite_on_its_own() {
         let watch = RemoteWatch {
+            provider_id: None,
             ids: db::ExternalIds {
                 tmdb: Some(603),
                 ..Default::default()
@@ -739,6 +738,7 @@ mod tests {
     #[test]
     fn remote_user_data_can_carry_a_rating_on_its_own() {
         let watch = RemoteWatch {
+            provider_id: None,
             ids: db::ExternalIds {
                 tmdb: Some(603),
                 ..Default::default()

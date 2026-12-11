@@ -13,6 +13,7 @@ ARG BGUTIL_POT_VER=0.8.1
 ENV DEBIAN_FRONTEND=noninteractive
 ENV WEB_PATH=/app/jellyfin-web
 ENV DASHBOARD_PATH=/app/dashboard
+ENV REMUX_WEB_PATH=/app/remux-web
 ENV DATABASE_URL=sqlite:///data/db.sqlite?mode=rwc
 ENV LOG_FILE=/data/logs/remux.jsonl
 ENV TORRENT_DATA_DIR=/data/torrents
@@ -32,7 +33,7 @@ RUN apt-get update \
         > /etc/apt/sources.list.d/jellyfin.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        jellyfin-ffmpeg7 \
+        jellyfin-ffmpeg8 \
         python3 \
         python3-pip \
         libdrm2 \
@@ -41,6 +42,7 @@ RUN apt-get update \
         libfontconfig1 \
         libfreetype6 \
         libssl3 \
+        tzdata \
     && pip3 install --break-system-packages yt-dlp "curl-cffi>=0.10,<0.15" \
     && if [ "${TARGETARCH}" = "amd64" ]; then BGUTIL_ARCH="x86_64"; else BGUTIL_ARCH="aarch64"; fi \
     && curl -fsSL "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/download/v${BGUTIL_POT_VER}/bgutil-pot-linux-${BGUTIL_ARCH}" \
@@ -77,6 +79,7 @@ WORKDIR /app
 COPY remux-server .
 COPY dashboard ./dashboard
 COPY jellyfin-web ./jellyfin-web
+COPY remux-web ./remux-web
 
 EXPOSE 3000
 

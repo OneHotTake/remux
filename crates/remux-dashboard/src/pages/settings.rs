@@ -5,11 +5,12 @@ use crate::{
 };
 use dioxus::prelude::*;
 use remux_sdks::remux::{
-    CountryInfo, CultureDto, EmbeddedSubtitleHandling, EncodingOptions, GetCountries,
-    GetCultures, GetEncodingConfiguration, GetIntroConfiguration,
-    GetSystemConfiguration, HardwareAccelerationType, IntroOptions, IntroOrder,
-    IntroTriggers, ServerConfiguration, SortMediaSourcesMode, StartTask,
-    UpdateEncodingConfiguration, UpdateIntroConfiguration, UpdateSystemConfiguration,
+    CountryInfo, CultureDto, DefaultWebClient, EmbeddedSubtitleHandling,
+    EncodingOptions, GetCountries, GetCultures, GetEncodingConfiguration,
+    GetIntroConfiguration, GetSystemConfiguration, HardwareAccelerationType,
+    IntroOptions, IntroOrder, IntroTriggers, ServerConfiguration, SortMediaSourcesMode,
+    StartTask, UpdateEncodingConfiguration, UpdateIntroConfiguration,
+    UpdateSystemConfiguration,
 };
 
 #[component]
@@ -18,16 +19,22 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
     let mut server_name = use_signal(String::new);
     let mut metadata_country = use_signal(|| "US".to_string());
     let mut metadata_language = use_signal(|| "en".to_string());
+    let mut default_web_client = use_signal(DefaultWebClient::default);
     let mut countries: Signal<Vec<CountryInfo>> = use_signal(Vec::new);
     let mut cultures: Signal<Vec<CultureDto>> = use_signal(Vec::new);
     let mut catalog_max_items = use_signal(|| 100_i64);
     let mut meta_concurrency = use_signal(|| 20_i64);
     let mut addon_fetch_timeout_secs = use_signal(|| 5_i64);
+    let mut stream_ttl_secs =
+        use_signal(|| ServerConfiguration::DEFAULT_STREAM_TTL_SECS);
+    let mut series_cast_limit =
+        use_signal(|| ServerConfiguration::DEFAULT_SERIES_CAST_LIMIT);
     let mut filter_digital_release = use_signal(|| true);
     let mut digital_release_buffer = use_signal(|| 0_i64);
     let mut subtitle_languages = use_signal(String::new);
     let mut quick_connect_enabled = use_signal(|| true);
     let mut enable_next_up_in_continue_watching = use_signal(|| false);
+    let mut force_default_view_order = use_signal(|| false);
     let mut loading = use_signal(|| true);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
@@ -57,6 +64,10 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                             .clone()
                             .unwrap_or_else(|| "en".to_string()),
                     );
+                    default_web_client.set(
+                        cfg.default_web_client
+                            .unwrap_or_default(),
+                    );
                     catalog_max_items.set(
                         cfg.catalog_max_items
                             .unwrap_or(100),
@@ -65,6 +76,11 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                     addon_fetch_timeout_secs.set(
                         cfg.addon_fetch_timeout_secs
                             .unwrap_or(5),
+                    );
+                    stream_ttl_secs.set(cfg.stream_ttl_secs());
+                    series_cast_limit.set(
+                        cfg.series_cast_limit
+                            .unwrap_or(ServerConfiguration::DEFAULT_SERIES_CAST_LIMIT),
                     );
                     filter_digital_release.set(cfg.filter_by_digital_release_date);
                     digital_release_buffer.set(cfg.digital_release_buffer_days);
@@ -80,6 +96,10 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                     );
                     enable_next_up_in_continue_watching.set(
                         cfg.enable_next_up_in_continue_watching
+                            .unwrap_or(false),
+                    );
+                    force_default_view_order.set(
+                        cfg.force_default_view_order
                             .unwrap_or(false),
                     );
                     base_cfg.set(Some(cfg));
@@ -114,9 +134,12 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         let language = metadata_language
             .peek()
             .clone();
+        let web_client = *default_web_client.peek();
         let max = *catalog_max_items.peek();
         let concurrency = *meta_concurrency.peek();
         let addon_timeout = *addon_fetch_timeout_secs.peek();
+        let stream_ttl = *stream_ttl_secs.peek();
+        let cast_limit = *series_cast_limit.peek();
         let filter_dr = *filter_digital_release.peek();
         let dr_buffer = *digital_release_buffer.peek();
         let sub_langs_str = subtitle_languages
@@ -124,6 +147,7 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
             .clone();
         let qc_enabled = *quick_connect_enabled.peek();
         let next_up_unified = *enable_next_up_in_continue_watching.peek();
+        let force_view_order = *force_default_view_order.peek();
 
         let mut cfg = base_cfg
             .peek()
@@ -132,11 +156,15 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         cfg.server_name = Some(name);
         cfg.metadata_country_code = Some(country);
         cfg.preferred_metadata_language = Some(language);
+        cfg.default_web_client = Some(web_client);
         cfg.quick_connect_available = Some(qc_enabled);
         cfg.enable_next_up_in_continue_watching = Some(next_up_unified);
+        cfg.force_default_view_order = Some(force_view_order);
         cfg.catalog_max_items = Some(max);
         cfg.meta_concurrency = concurrency;
         cfg.addon_fetch_timeout_secs = Some(addon_timeout);
+        cfg.stream_ttl_secs = Some(stream_ttl);
+        cfg.series_cast_limit = Some(cast_limit.max(0));
         cfg.filter_by_digital_release_date = filter_dr;
         cfg.digital_release_buffer_days = dr_buffer;
         cfg.subtitle_languages = Some(
@@ -154,6 +182,15 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         error.set(None);
         saved.set(false);
         spawn(async move {
+            // The backup card on this page saves its own fields; keep the
+            // stored values so this save does not revert them.
+            if let Ok(latest) = client
+                .execute(GetSystemConfiguration)
+                .await
+            {
+                cfg.database_backup_path = latest.database_backup_path;
+                cfg.database_backup_keep = latest.database_backup_keep;
+            }
             match client
                 .execute(UpdateSystemConfiguration { config: cfg })
                 .await
@@ -165,6 +202,8 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
         });
     };
 
+    let stream_ttl_min = *ServerConfiguration::STREAM_TTL_SECS_RANGE.start();
+    let stream_ttl_max = *ServerConfiguration::STREAM_TTL_SECS_RANGE.end();
     rsx! {
         Card { title: "General Settings",
             if *loading.read() {
@@ -217,6 +256,24 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                                     }
                                 }
                             }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "s-web-client", "Default Web Client" }
+                            select {
+                                id: "s-web-client",
+                                class: "select-input",
+                                value: "{default_web_client.read().as_str()}",
+                                onchange: move |e| default_web_client.set(DefaultWebClient::from_str_lossy(&e.value())),
+                                for client in DefaultWebClient::ALL {
+                                    option {
+                                        value: "{client.as_str()}",
+                                        selected: *default_web_client.read() == client,
+                                        "{client.label()}"
+                                    }
+                                }
+                            }
+                            p { class: "field-hint", "Opened when you visit the server address. Both clients stay available at /web/ and /remux/." }
                         }
 
                         div { class: "field",
@@ -275,6 +332,45 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                             }
                             p { class: "field-hint",
                                 "Max time to wait for a single metadata addon's response before treating it as failed and moving on. Lower values keep a slow or unreachable addon from stalling a refresh; higher values give slow addons more room to respond. Default: 5."
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "s-stream-ttl", "Stream List Cache (seconds)" }
+                            input {
+                                id: "s-stream-ttl",
+                                r#type: "number",
+                                class: "field-input",
+                                min: "{stream_ttl_min}",
+                                max: "{stream_ttl_max}",
+                                value: "{stream_ttl_secs}",
+                                oninput: move |e| {
+                                    if let Ok(n) = e.value().parse::<i64>() {
+                                        stream_ttl_secs.set(n);
+                                    }
+                                },
+                            }
+                            p { class: "field-hint",
+                                "How long an item's stream list from each addon is reused before the addon is asked again. Lower values keep lists fresher; higher values make fewer addon calls. {stream_ttl_min} to {stream_ttl_max}. Default: 60."
+                            }
+                        }
+
+                        div { class: "field",
+                            label { class: "field-label", r#for: "s-series-cast", "Series Cast Limit" }
+                            input {
+                                id: "s-series-cast",
+                                r#type: "number",
+                                class: "field-input",
+                                min: "0",
+                                value: "{series_cast_limit}",
+                                oninput: move |e| {
+                                    if let Ok(n) = e.value().parse::<i64>() {
+                                        series_cast_limit.set(n);
+                                    }
+                                },
+                            }
+                            p { class: "field-hint",
+                                "How many cast members a series keeps, the ones in the most episodes. Long-running shows list hundreds of one-episode actors, who stay on their episodes as guest stars. 0 keeps everyone. Applies on the next metadata refresh. Default: 50."
                             }
                         }
 
@@ -341,6 +437,15 @@ pub fn ServerSettingsCard(app_state: AppState) -> Element {
                                 description: "Add the next released episode of a started series when that series has no episode currently in progress. Disabled by default.",
                                 checked: *enable_next_up_in_continue_watching.read(),
                                 on_change: move |v| enable_next_up_in_continue_watching.set(v),
+                            }
+                        }
+
+                        div { class: "field",
+                            ToggleRow {
+                                label: "Force default library order",
+                                description: "Ignore users' own home screen ordering and show everyone the library order set in the dashboard. Users' saved orders are kept and apply again when this is off.",
+                                checked: *force_default_view_order.read(),
+                                on_change: move |v| force_default_view_order.set(v),
                             }
                         }
 
@@ -624,7 +729,7 @@ pub fn PlaybackSettingsCard(app_state: AppState) -> Element {
                         div { class: "field",
                             ToggleRow {
                                 label: "Remuxing",
-                                description: "Allow the server to remux streams (copy video and audio into a different container). When disabled, only direct play is served. Per-user policy can restrict this further.",
+                                description: "Allow the server to remux streams (copy video and audio into a different container). When disabled, pure remux requests fall back to direct play. Audio and video transcoding remain independently controlled. Per-user policy can restrict this further.",
                                 checked: *enable_remuxing.read(),
                                 on_change: move |v| enable_remuxing.set(v),
                             }
@@ -633,14 +738,13 @@ pub fn PlaybackSettingsCard(app_state: AppState) -> Element {
                         div { class: "field",
                             label { class: "field-label", "Unsupported Subtitle Handling" }
                             div { class: "field-hint",
-                                "What to do with embedded subtitle streams the client device doesn't support. Burn encodes them into the video. Extract delivers them separately via the subtitle stream endpoint (may be slow for remote sources). Strip removes them from the media source so the client never sees them — no subtitle-triggered transcoding."
+                                "Fallback for an embedded subtitle the client device doesn't support, used when extraction isn't attempted (local files always try extraction first; remote sources never extract). Burn encodes it into the video. Strip removes it from the media source so the client never sees it — no subtitle-triggered transcoding."
                             }
                             select {
                                 class: "select-input",
                                 value: subtitle_mode.read().clone(),
                                 onchange: move |e| subtitle_mode.set(e.value()),
                                 option { value: "Burn", "Burn into video (default)" }
-                                option { value: "Extract", "Extract and deliver separately" }
                                 option { value: "Strip", "Strip (remove, no transcoding)" }
                             }
                         }
@@ -987,7 +1091,7 @@ pub fn StreamSortingSettingsCard(app_state: AppState) -> Element {
                     div { class: "field",
                         label { class: "field-label", r#for: "sort-media-sources", "Sort streams by device capability" }
                         div { class: "field-hint", "{description}" }
-                        if matches!(*sort_mode.read(), SortMediaSourcesMode::Best | SortMediaSourcesMode::Compatibility) {
+                        if matches!(*sort_mode.read(), SortMediaSourcesMode::Best | SortMediaSourcesMode::Compatibility | SortMediaSourcesMode::AddonOrder) {
                             div { class: "field-hint", "{DEVICE_SORTING_HINT}" }
                         }
                         select {
@@ -1021,6 +1125,7 @@ pub fn StreamSortingSettingsCard(app_state: AppState) -> Element {
                             option { value: "Best", selected: *sort_mode.read() == SortMediaSourcesMode::Best, "Best" }
                             option { value: "Compatibility", selected: *sort_mode.read() == SortMediaSourcesMode::Compatibility, "Compatibility" }
                             option { value: "Quality", selected: *sort_mode.read() == SortMediaSourcesMode::Quality, "Quality" }
+                            option { value: "AddonOrder", selected: *sort_mode.read() == SortMediaSourcesMode::AddonOrder, "Addon order" }
                         }
                     }
                     ToggleRow {

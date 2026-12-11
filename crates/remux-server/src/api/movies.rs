@@ -4,14 +4,14 @@ use axum::{Json, extract::State, response::IntoResponse};
 use axum_anyhow::ApiResult as Result;
 use axum_extra::extract::Query;
 use remux_macros::{get, query};
+use remux_sdks::remux::MetadataLanguage;
 use uuid::Uuid;
 
-use crate::{AppState, api, db, db::auth::AuthSession};
+use crate::{AppState, api, db, db::auth::TargetUser};
 
 #[query]
 #[derive(Debug, Default)]
 pub struct GetMovieRecommendationsQuery {
-    pub user_id: Option<Uuid>,
     pub parent_id: Option<Uuid>,
     pub category_limit: Option<u32>,
     pub item_limit: Option<u32>,
@@ -20,27 +20,27 @@ pub struct GetMovieRecommendationsQuery {
 #[get("/movies/recommendations")]
 pub async fn movies_recommendations(
     State(state): State<AppState>,
-    session: AuthSession,
+    TargetUser(user): TargetUser,
     Query(q): Query<GetMovieRecommendationsQuery>,
 ) -> Result<impl IntoResponse> {
-    let user_id = q
-        .user_id
-        .unwrap_or(
-            session
-                .user
-                .id,
-        );
     let categories = build_recommendations(
         &state
             .ctx
             .db,
-        user_id,
+        user.id,
         q.parent_id,
         db::MediaKind::Movie,
         q.category_limit
             .unwrap_or(5) as usize,
         q.item_limit
             .unwrap_or(8),
+        user.metadata_language(
+            &state
+                .ctx
+                .db,
+        )
+        .await
+        .as_ref(),
     )
     .await?;
     Ok(Json(categories))
@@ -53,6 +53,7 @@ pub(super) async fn build_recommendations(
     kind: db::MediaKind,
     category_limit: usize,
     item_limit: u32,
+    metadata_language: Option<&MetadataLanguage>,
 ) -> Result<Vec<api::RecommendationDto>> {
     // Recently played (up to 7), ordered by last played date.
     let recently_played = db::Media::get_by_filter(
@@ -114,6 +115,7 @@ pub(super) async fn build_recommendations(
         parent_id,
         item_limit,
         api::RecommendationType::SimilarToRecentlyPlayed,
+        metadata_language,
     )
     .await?;
     let similar_liked = build_similar_categories(
@@ -123,13 +125,20 @@ pub(super) async fn build_recommendations(
         parent_id,
         item_limit,
         api::RecommendationType::SimilarToLikedItem,
+        metadata_language,
     )
     .await?;
 
     // Build HasActorFromRecentlyPlayed categories from top 6 recently played movies.
-    let actor_cats =
-        build_actor_categories(db, &recently_played, kind, parent_id, item_limit)
-            .await?;
+    let actor_cats = build_actor_categories(
+        db,
+        &recently_played,
+        kind,
+        parent_id,
+        item_limit,
+        metadata_language,
+    )
+    .await?;
 
     // Round-robin interleave: 2 from recent, 2 from liked, 1 from actor per cycle.
     let mut result = Vec::with_capacity(category_limit);
@@ -182,6 +191,7 @@ async fn build_similar_categories(
     parent_id: Option<Uuid>,
     item_limit: u32,
     rec_type: api::RecommendationType,
+    metadata_language: Option<&MetadataLanguage>,
 ) -> Result<Vec<api::RecommendationDto>> {
     let mut cats = Vec::new();
     for baseline in baselines {
@@ -200,7 +210,7 @@ async fn build_similar_categories(
         if genre_ids.is_empty() {
             continue;
         }
-        let items: Vec<_> = db::Media::get_by_filter(
+        let items: Vec<db::Media> = db::Media::get_by_filter(
             db,
             &db::MediaFilter {
                 kind: Some(vec![kind.clone()]),
@@ -219,18 +229,30 @@ async fn build_similar_categories(
         .into_iter()
         .filter(|m| m.id != baseline.id)
         .take(item_limit as usize)
-        .map(|m| api::db_media_to_item(m, false))
-        .collect();
+        .collect::<Vec<_>>();
         if items.is_empty() {
             continue;
         }
+        let translations = db::Translations::load(
+            db,
+            metadata_language,
+            items
+                .iter()
+                .chain([&baseline]),
+        )
+        .await;
+        let items: Vec<_> = items
+            .into_iter()
+            .map(|m| api::db_media_to_item(m, false, &translations))
+            .collect();
         cats.push(api::RecommendationDto {
             category_id: Some(baseline.id),
             recommendation_type: rec_type,
             baseline_item_name: Some(
-                baseline
-                    .title
-                    .clone(),
+                translations
+                    .title(&baseline.id)
+                    .unwrap_or(&baseline.title)
+                    .to_string(),
             ),
             baseline_item_id: Some(baseline.id),
             items,
@@ -245,6 +267,7 @@ async fn build_actor_categories(
     kind: db::MediaKind,
     parent_id: Option<Uuid>,
     item_limit: u32,
+    metadata_language: Option<&MetadataLanguage>,
 ) -> Result<Vec<api::RecommendationDto>> {
     let mut cats = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -282,7 +305,7 @@ async fn build_actor_categories(
                 continue;
             }
 
-            let items: Vec<_> = db::Media::get_by_filter(
+            let items: Vec<db::Media> = db::Media::get_by_filter(
                 db,
                 &db::MediaFilter {
                     kind: Some(vec![kind.clone()]),
@@ -300,8 +323,13 @@ async fn build_actor_categories(
             .records
             .into_iter()
             .take(item_limit as usize)
-            .map(|m| api::db_media_to_item(m, false))
             .collect();
+            let translations =
+                db::Translations::load(db, metadata_language, &items).await;
+            let items: Vec<_> = items
+                .into_iter()
+                .map(|m| api::db_media_to_item(m, false, &translations))
+                .collect();
 
             if !items.is_empty() {
                 cats.push(api::RecommendationDto {

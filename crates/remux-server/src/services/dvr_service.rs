@@ -537,8 +537,11 @@ impl DvrService {
                         }),
                     )
                 };
-                if let Some(existing) = find_existing().await? {
-                    return Ok(existing);
+                match find_existing().await {
+                    Ok(Some(existing)) => return Ok(existing),
+                    Ok(None) => {}
+                    Err(error) if fixture_id.is_some() => return Err(error),
+                    Err(_) => return schedule().await,
                 }
                 match schedule().await {
                     Ok(recording) => Ok(recording),
@@ -1183,7 +1186,7 @@ impl DvrService {
         let mut items: Vec<api::BaseItemDto> = result
             .records
             .into_iter()
-            .map(|m| api::db_media_to_item(m, false))
+            .map(|m| api::db_media_to_item(m, false, &db::Translations::none()))
             .collect();
         newest_first(&mut items);
         Ok(items)
@@ -1214,7 +1217,11 @@ impl DvrService {
                 .streams(&ctx.db)
                 .await?,
         );
-        Ok(Some(api::db_media_to_item(media, false)))
+        Ok(Some(api::db_media_to_item(
+            media,
+            false,
+            &db::Translations::none(),
+        )))
     }
 
     /// Deletes the recording on its instance and the synced row. With that
@@ -1549,7 +1556,7 @@ impl ProgramTimers {
                 .cloned(),
             _ => None,
         };
-        let mut item = api::db_media_to_item(row, false);
+        let mut item = api::db_media_to_item(row, false, &db::Translations::none());
         if let Some((timer_id, series_timer_id)) = ids {
             item.timer_id = Some(timer_id);
             item.series_timer_id = series_timer_id;
@@ -1623,6 +1630,7 @@ fn timer_from_recording(
                             .to_string(),
                     ),
                     false,
+                    &db::Translations::none(),
                 )
             }),
         dispatcharr_program_id: rec.program_key(),
@@ -2108,7 +2116,7 @@ mod tests {
                     .into(),
             },
             resources: vec![],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             created_at: now,
@@ -2116,6 +2124,8 @@ mod tests {
             system: false,
             is_default: true,
             http_redirect_stream: false,
+            probe_on_scan: false,
+            subtitle_extraction: false,
             service_filter: vec![],
         };
         row.insert(&ctx.db)
