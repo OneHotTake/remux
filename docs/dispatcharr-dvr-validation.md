@@ -68,4 +68,10 @@ fixture ID and the original airing. An expired ordinary test exposed an
 inactive recorder scheduler. After scheduler recovery, a fresh 90-second
 ordinary timer completed without a fixture ID. The resulting file decoded
 with H.264 video and AAC audio. Remux returned HTTP 206 at the start and
-after a seek. The live game's completed-file and replay checks are pending.
+after a seek.
+
+Cornell–Marshall completed as one Dispatcharr recording on December 12.
+The 2-hour, 42-minute file decoded with H.264 video and AAC audio. Both Remux
+builds returned the original guide airing and fixture ID, and served byte ranges
+at the start and after seeking. Retrying the booking after completion created
+no additional recording.
